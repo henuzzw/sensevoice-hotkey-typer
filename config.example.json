@@ -1,0 +1,16 @@
+{
+  "asr_engine": "auto",
+  "local_num_threads": 4,
+  "hold_key": "caps_lock",
+  "hold_delay_seconds": 0.20,
+  "min_duration_seconds": 0.30,
+  "max_duration_seconds": 180.0,
+  "min_rms": 75.0,
+  "auto_press_enter": false,
+  "restore_clipboard": true,
+  "play_beeps": true,
+  "show_hud": true,
+  "siliconflow_api_key": "",
+  "asr_base_url": "https://api.siliconflow.cn/v1/audio/transcriptions",
+  "asr_model": "FunAudioLLM/SenseVoiceSmall"
+}
