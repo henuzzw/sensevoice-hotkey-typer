@@ -176,6 +176,10 @@ powershell -ExecutionPolicy Bypass -File .\install_autostart_windows.ps1
 
 ---
 
+## 📋 更新日志
+
+完整版本变更与架构优化记录请见 [CHANGELOG.md](./CHANGELOG.md)。
+
 ## 🙏 致谢（底层开源项目）
 
 - [FunAudioLLM/SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（阿里通义实验室开源多语言语音理解模型）
