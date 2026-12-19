@@ -786,6 +786,9 @@ class MacNativeHUDAndTray:
                 self._event_tap = None
                 self._tap_source = None
                 self._tap_cb_ref = None
+                self._hid_mgr = None
+                self._hid_cb_ref = None
+                self._fn_is_down = False
                 self._menu_items: dict[str, Any] = {}
                 return self
 
@@ -914,13 +917,109 @@ class MacNativeHUDAndTray:
                     self._wave = wave
                     self._layout_panel(expanded=False)
 
-                # 3. Native CGEventTap on main CFRunLoop for 0ms Apple Silicon Fn/Globe & global hotkeys
+                # 3. Native CGEventTap + IOKit IOHIDManager on main CFRunLoop for 0ms Apple Silicon Fn/Globe & hotkeys
                 self._setup_event_tap()
+                self._setup_hid_fn_monitor()
 
                 # 4. 50Hz main-thread timer draining UI command queue for instant HUD response
                 self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                     0.02, self, "pollTimer:", None, True
                 )
+
+            @objc.python_method
+            def _emit_fn_state(self, is_down: bool, code: int) -> None:
+                if is_down == self._fn_is_down:
+                    return
+                self._fn_is_down = is_down
+                on_key_event = self._owner._callbacks.get("on_key_event")
+                if on_key_event:
+                    on_key_event("fn", is_down, code)
+
+            @objc.python_method
+            def _setup_hid_fn_monitor(self) -> None:
+                """
+                Direct IOKit IOHIDManager listener for Apple Silicon built-in & Magic Keyboard Fn/Globe key:
+                  - UsagePage 0xFF (255), Usage 0x03 (3): Apple Internal Keyboard Fn/Globe
+                  - UsagePage 0x0C (12),  Usage 0x029D (669): External Apple Magic Keyboard Globe
+                Works on macOS Sonoma/Sequoia/27 even when CGEventTap filters out raw Globe events!
+                """
+                on_hid_status = self._owner._callbacks.get("on_hid_status")
+                try:
+                    import ctypes
+
+                    iokit = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/IOKit.framework/IOKit")
+                    cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+                    IOHIDValueCallback = ctypes.CFUNCTYPE(
+                        None, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p
+                    )
+                    iokit.IOHIDManagerCreate.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                    iokit.IOHIDManagerCreate.restype = ctypes.c_void_p
+                    iokit.IOHIDManagerSetDeviceMatching.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                    iokit.IOHIDManagerSetDeviceMatching.restype = None
+                    iokit.IOHIDManagerRegisterInputValueCallback.argtypes = [
+                        ctypes.c_void_p,
+                        IOHIDValueCallback,
+                        ctypes.c_void_p,
+                    ]
+                    iokit.IOHIDManagerRegisterInputValueCallback.restype = None
+                    iokit.IOHIDManagerScheduleWithRunLoop.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                    ]
+                    iokit.IOHIDManagerScheduleWithRunLoop.restype = None
+                    iokit.IOHIDManagerOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                    iokit.IOHIDManagerOpen.restype = ctypes.c_int32
+                    iokit.IOHIDValueGetElement.argtypes = [ctypes.c_void_p]
+                    iokit.IOHIDValueGetElement.restype = ctypes.c_void_p
+                    iokit.IOHIDElementGetUsagePage.argtypes = [ctypes.c_void_p]
+                    iokit.IOHIDElementGetUsagePage.restype = ctypes.c_uint32
+                    iokit.IOHIDElementGetUsage.argtypes = [ctypes.c_void_p]
+                    iokit.IOHIDElementGetUsage.restype = ctypes.c_uint32
+                    iokit.IOHIDValueGetIntegerValue.argtypes = [ctypes.c_void_p]
+                    iokit.IOHIDValueGetIntegerValue.restype = ctypes.c_long
+                    cf.CFRunLoopGetCurrent.argtypes = []
+                    cf.CFRunLoopGetCurrent.restype = ctypes.c_void_p
+
+                    kCFRunLoopCommonModes = ctypes.c_void_p.in_dll(cf, "kCFRunLoopCommonModes")
+
+                    def _hid_cb(ctx: Any, res: int, sender: Any, value: Any) -> None:
+                        try:
+                            if not value:
+                                return
+                            elem = iokit.IOHIDValueGetElement(value)
+                            if not elem:
+                                return
+                            page = int(iokit.IOHIDElementGetUsagePage(elem))
+                            usage = int(iokit.IOHIDElementGetUsage(elem))
+                            if (page == 0xFF and usage == 0x03) or (page == 0x0C and usage == 0x029D):
+                                pressed = int(iokit.IOHIDValueGetIntegerValue(value)) != 0
+                                self._emit_fn_state(pressed, (page << 16) | usage)
+                        except Exception:
+                            pass
+
+                    cb_ref = IOHIDValueCallback(_hid_cb)
+                    mgr = iokit.IOHIDManagerCreate(None, 0)
+                    if not mgr:
+                        if on_hid_status:
+                            on_hid_status(False, "IOHIDManagerCreate returned NULL")
+                        return
+                    iokit.IOHIDManagerSetDeviceMatching(mgr, None)
+                    iokit.IOHIDManagerRegisterInputValueCallback(mgr, cb_ref, None)
+                    iokit.IOHIDManagerScheduleWithRunLoop(mgr, cf.CFRunLoopGetCurrent(), kCFRunLoopCommonModes)
+                    ret = int(iokit.IOHIDManagerOpen(mgr, 0))
+                    if ret == 0:
+                        self._hid_mgr = mgr
+                        self._hid_cb_ref = cb_ref
+                        if on_hid_status:
+                            on_hid_status(True, "kIOReturnSuccess (0xFF/0x03 + 0x0C/0x029D)")
+                    else:
+                        if on_hid_status:
+                            on_hid_status(False, f"IOHIDManagerOpen ret={hex(ret & 0xFFFFFFFF)}")
+                except Exception as exc:
+                    if on_hid_status:
+                        on_hid_status(False, str(exc))
 
             @objc.python_method
             def _setup_event_tap(self) -> None:
@@ -972,7 +1071,7 @@ class MacNativeHUDAndTray:
                                 fn_now = bool(flags & fn_mask)
                                 if fn_now != mod_state["fn"]:
                                     mod_state["fn"] = fn_now
-                                    on_key_event("fn", fn_now, kc)
+                                    self._emit_fn_state(fn_now, kc)
                                 if kc in mod_kc_map:
                                     name, bit = mod_kc_map[kc]
                                     down = bool(flags & bit)

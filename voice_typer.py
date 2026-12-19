@@ -1246,6 +1246,7 @@ class VoiceTyperApp:
                     "restart": self.restart_self,
                     "on_key_event": self._on_macos_tap_key_event,
                     "on_tap_status": self._on_macos_tap_status,
+                    "on_hid_status": self._on_macos_hid_status,
                     "quit": self.shutdown,
                     "get_state": self.get_ui_state,
                 },
@@ -1256,9 +1257,16 @@ class VoiceTyperApp:
     def _on_macos_tap_status(self, active: bool, detail: str) -> None:
         self._mac_tap_active = bool(active)
         if active:
-            self.logger.info("macOS 原生 CGEventTap 监听已激活（0ms 支持 Apple Silicon Fn/Globe 物理键）")
+            self.logger.info("macOS 原生 CGEventTap 监听已激活")
         else:
             self.logger.warning("macOS CGEventTap 创建失败 (%s)，回退轮询模式（请检查辅助功能/输入监控权限）", detail)
+
+    def _on_macos_hid_status(self, active: bool, detail: str) -> None:
+        if active:
+            self._mac_tap_active = True
+            self.logger.info("macOS 原生 IOKit IOHIDManager Fn/Globe 硬件监听已激活 (%s)", detail)
+        else:
+            self.logger.warning("macOS IOKit IOHIDManager 未启用 (%s)", detail)
 
     def _on_macos_tap_key_event(self, kname: str, is_down: bool, keycode: int) -> None:
         """Ultra-fast non-blocking enqueue called from CGEventTap callback."""
