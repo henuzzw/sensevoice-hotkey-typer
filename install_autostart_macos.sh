@@ -63,14 +63,15 @@ if pgrep -f "$SCRIPT_PATH" >/dev/null 2>&1; then
   PID="$(pgrep -f "$SCRIPT_PATH" | head -n 1)"
   echo "[OK] 已注册 macOS 开机自启 LaunchAgent: $PLIST_PATH"
   echo "[OK] SenseVoice 实时语音输入已启动 (PID=$PID)"
-  REAL_PY="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+  APP_BUNDLE="$("$PYTHON_BIN" -c 'import AppKit; print(AppKit.NSBundle.mainBundle().bundlePath())' 2>/dev/null || "$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
   echo ""
-  echo "⚠️  首次在 Mac 上使用，请务必确认以下系统权限已开启："
-  echo "   1. 系统设置 → 隐私与安全性 → 麦克风（允许 Python / 终端访问）"
-  echo "   2. 系统设置 → 隐私与安全性 → 辅助功能（点击 + 号添加或勾选: $REAL_PY ）"
-  echo "   3. 系统设置 → 隐私与安全性 → 输入监控（若快捷键无响应请一并勾选上述 Python）"
+  echo "⚠️  首次在 Mac 上使用，请务必开启以下系统权限（勾选下方 Python.app 后点状态栏重启）："
+  echo "   目标应用路径: $APP_BUNDLE"
+  echo "   1. 系统设置 → 隐私与安全性 → 麦克风（允许 Python 访问）"
+  echo "   2. 系统设置 → 隐私与安全性 → 辅助功能（勾选 Python，用于自动粘贴/实时上屏）"
+  echo "   3. 系统设置 → 隐私与安全性 → 输入监控（勾选 Python，按 Fn 快捷键必开！）"
   echo ""
-  echo "💡 提示：点击顶部状态栏绿色麦克风图标 → 「辅助功能权限检查」，可一键触发系统授权弹窗并打开设置。"
+  echo "💡 提示：点击顶部状态栏绿色麦克风图标，可一键定位 Python.app、一键打开权限设置并重启生效。"
 else
   echo "[WARN] 未能检测到运行中的 voice_typer.py，请检查 $LOG_DIR/launchd.err.log 与 $LOG_DIR/voice_typer.log" >&2
   exit 1

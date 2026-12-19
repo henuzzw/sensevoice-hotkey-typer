@@ -59,6 +59,65 @@ def is_accessibility_trusted(prompt: bool = False) -> bool:
         return False
 
 
+def is_input_monitoring_trusted() -> bool:
+    if sys.platform != "darwin":
+        return True
+    try:
+        import Quartz
+
+        return bool(Quartz.CGPreflightListenEventAccess())
+    except Exception:
+        return False
+
+
+def request_input_monitoring() -> bool:
+    if sys.platform != "darwin":
+        return True
+    try:
+        import Quartz
+
+        return bool(Quartz.CGRequestListenEventAccess())
+    except Exception:
+        return False
+
+
+def get_python_app_path() -> str:
+    """Return the actual .app bundle path macOS TCC uses for permissions (e.g. Python.app)."""
+    if sys.platform != "darwin":
+        return sys.executable
+    try:
+        from AppKit import NSBundle
+
+        bp = NSBundle.mainBundle().bundlePath()
+        if bp:
+            return str(bp)
+    except Exception:
+        pass
+    return os.path.realpath(sys.executable)
+
+
+def reveal_python_app_in_finder() -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.Popen(
+            ["open", "-R", get_python_app_path()],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+# Thread-safe cache of main-thread NSEvent.modifierFlags() sampled at 25Hz
+_LAST_MAINTHREAD_MOD_FLAGS: int = 0
+
+
+def set_mainthread_modifier_flags(flags: int) -> None:
+    global _LAST_MAINTHREAD_MOD_FLAGS
+    _LAST_MAINTHREAD_MOD_FLAGS = int(flags)
+
+
 def open_accessibility_settings() -> None:
     if sys.platform != "darwin":
         return
@@ -217,20 +276,30 @@ def detect_focused_input_state() -> str:
 
 def is_fn_key_down() -> bool:
     """
-    Reliably detect physical macOS Fn (Globe) key hold.
-    Arrow/Nav/F-keys also set kCGEventFlagMaskSecondaryFn on macOS, so we filter those out.
+    Reliably detect physical macOS Fn (Globe) key hold via three sources:
+      1. Quartz CGEventSourceKeyState(kVK_Function=63)
+      2. Quartz CGEventSourceFlagsState (HID + Combined) & kCGEventFlagMaskSecondaryFn
+      3. Main-thread AppKit NSEvent.modifierFlags() & NSEventModifierFlagFunction (0x800000)
+    Arrow/Nav/F-keys also set SecondaryFn on macOS, so those are filtered out cleanly.
     """
     if sys.platform != "darwin":
         return False
     try:
         import Quartz
 
-        src = Quartz.kCGEventSourceStateCombinedSessionState
-        if bool(Quartz.CGEventSourceKeyState(src, MAC_VK_MAP["fn"])):
+        src_comb = Quartz.kCGEventSourceStateCombinedSessionState
+        src_hid = Quartz.kCGEventSourceStateHIDSystemState
+        if bool(Quartz.CGEventSourceKeyState(src_comb, MAC_VK_MAP["fn"])) or bool(
+            Quartz.CGEventSourceKeyState(src_hid, MAC_VK_MAP["fn"])
+        ):
             return True
-        flags = Quartz.CGEventSourceFlagsState(src)
-        if flags & Quartz.kCGEventFlagMaskSecondaryFn:
-            if not any(Quartz.CGEventSourceKeyState(src, kc) for kc in _FN_IMPLICIT_KEYCODES):
+        flags = (
+            int(Quartz.CGEventSourceFlagsState(src_comb))
+            | int(Quartz.CGEventSourceFlagsState(src_hid))
+            | int(_LAST_MAINTHREAD_MOD_FLAGS)
+        )
+        if flags & int(Quartz.kCGEventFlagMaskSecondaryFn):
+            if not any(Quartz.CGEventSourceKeyState(src_comb, kc) for kc in _FN_IMPLICIT_KEYCODES):
                 return True
         return False
     except Exception:
@@ -769,7 +838,10 @@ class MacNativeHUDAndTray:
                 _add_item("enter", "↩️ 上屏后自动按回车发送", "onToggleEnter:")
                 _add_item("beeps", "🔔 录音提示音", "onToggleBeeps:")
                 _add_item("logs", "📂 打开日志目录", "onOpenLogs:")
-                _add_item("ax_perm", "🔐 辅助功能权限检查 / 打开设置", "onOpenAccessibility:")
+                _add_item("ax_perm", "🔐 1. 辅助功能权限检查 / 打开设置", "onOpenAccessibility:")
+                _add_item("im_perm", "⌨️ 2. 输入监控权限检查 / 打开设置", "onOpenInputMonitoring:")
+                _add_item("reveal_py", "📁 在 Finder 中定位 Python.app（可拖进权限列表）", "onRevealPythonApp:")
+                _add_item("restart", "🔄 重启语音输入（授权后点此立即生效）", "onRestartSelf:")
                 menu.addItem_(NSMenuItem.separatorItem())
                 _add_item("quit", "❌ 退出语音输入", "onQuit:")
 
@@ -939,7 +1011,11 @@ class MacNativeHUDAndTray:
                 self._menu_items["beeps"].setState_(1 if st.get("play_beeps", True) else 0)
                 trusted = is_accessibility_trusted(prompt=False)
                 self._menu_items["ax_perm"].setTitle_(
-                    "✅ 辅助功能权限已授权" if trusted else "⚠️ 未授权辅助功能（点击前往系统设置开启）"
+                    "✅ 1. 辅助功能权限已授权" if trusted else "⚠️ 1. 辅助功能未授权（点击授权）"
+                )
+                im_ok = is_input_monitoring_trusted()
+                self._menu_items["im_perm"].setTitle_(
+                    "✅ 2. 输入监控权限已授权" if im_ok else "⚠️ 2. 输入监控未授权（按 Fn 必开，点击授权）"
                 )
 
                 # Rebuild recent 15-item history submenu dynamically
@@ -1033,12 +1109,27 @@ class MacNativeHUDAndTray:
                 is_accessibility_trusted(prompt=True)
                 open_accessibility_settings()
 
+            def onOpenInputMonitoring_(self, sender: Any) -> None:
+                request_input_monitoring()
+                open_input_monitoring_settings()
+
+            def onRevealPythonApp_(self, sender: Any) -> None:
+                reveal_python_app_in_finder()
+
+            def onRestartSelf_(self, sender: Any) -> None:
+                cb = self._owner._callbacks.get("restart")
+                if cb:
+                    threading.Thread(target=cb, daemon=True).start()
+
             def onQuit_(self, sender: Any) -> None:
                 cb = self._owner._callbacks.get("quit")
                 if cb:
                     cb()
 
             def pollTimer_(self, timer: Any) -> None:
+                from AppKit import NSEvent
+
+                set_mainthread_modifier_flags(int(NSEvent.modifierFlags()))
                 now = time.monotonic()
                 try:
                     while True:

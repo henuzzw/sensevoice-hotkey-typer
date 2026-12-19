@@ -1240,6 +1240,7 @@ class VoiceTyperApp:
                     "toggle_enter": self.toggle_auto_enter,
                     "toggle_beeps": self.toggle_beeps,
                     "open_logs": self.open_logs_dir,
+                    "restart": self.restart_self,
                     "quit": self.shutdown,
                     "get_state": self.get_ui_state,
                 },
@@ -1448,6 +1449,35 @@ class VoiceTyperApp:
             os.startfile(str(LOG_DIR))  # noqa: S606
         elif IS_MACOS and macos_plat is not None:
             macos_plat.open_directory(LOG_DIR)
+
+    def restart_self(self) -> None:
+        """Cleanly respawn voice_typer.py so newly granted macOS TCC permissions take effect immediately."""
+        self.logger.info("正在重启 SenseVoice 语音输入以应用最新系统权限...")
+        self.hud.post("info", text="🔄 正在重启生效...", color="#38bdf8", duration_ms=1000)
+        import shlex
+        import subprocess
+
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.sensevoice.hotkey-typer.plist"
+        if IS_MACOS and plist.exists():
+            label = f"gui/{os.getuid()}/com.sensevoice.hotkey-typer"
+            subprocess.Popen(
+                ["/bin/sh", "-c", f"sleep 0.3 && launchctl kickstart -k {shlex.quote(label)}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+
+        script = str(Path(__file__).resolve())
+        py = sys.executable
+        cmd = f"sleep 0.8 && {shlex.quote(py)} {shlex.quote(script)}"
+        subprocess.Popen(
+            ["/bin/sh", "-c", cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.shutdown()
 
     def _set_tray_color(self, color: str) -> None:
         if IS_MACOS:
@@ -2134,10 +2164,21 @@ class VoiceTyperApp:
             return
         if IS_MACOS and macos_plat is not None:
             trusted = macos_plat.is_accessibility_trusted(prompt=True)
-            self.logger.info("已启用原生 macOS Quartz 快捷键监听 (accessibility_trusted=%s)", trusted)
-            if not trusted:
+            im_ok = macos_plat.is_input_monitoring_trusted()
+            if not im_ok:
+                macos_plat.request_input_monitoring()
+            self.logger.info(
+                "已启用原生 macOS Quartz + AppKit 快捷键监听 (accessibility=%s, input_monitoring=%s, app=%s)",
+                trusted,
+                im_ok,
+                macos_plat.get_python_app_path(),
+            )
+            if not trusted or not im_ok:
                 self.logger.warning(
-                    "尚未授予 macOS 辅助功能权限！请前往 系统设置 -> 隐私与安全性 -> 辅助功能 与 输入监控 勾选当前终端/Python。"
+                    "macOS 权限尚未全部开启 (辅助功能=%s, 输入监控=%s)！请在系统设置中勾选 %s 后重启。",
+                    trusted,
+                    im_ok,
+                    macos_plat.get_python_app_path(),
                 )
             return
         from pynput import keyboard
@@ -2327,8 +2368,11 @@ class VoiceTyperApp:
 
         mode_tag = "本地实时" if self._local_engine.is_available() else "云端"
         if IS_MACOS:
-            if macos_plat is not None and not macos_plat.is_accessibility_trusted(prompt=False):
-                ready_msg = "⚠️ 请在系统设置开启【辅助功能】权限"
+            if macos_plat is not None and (
+                not macos_plat.is_accessibility_trusted(prompt=False)
+                or not macos_plat.is_input_monitoring_trusted()
+            ):
+                ready_msg = "⚠️ 请点状态栏开启【辅助功能 + 输入监控】权限"
                 color = "#f59e0b"
             else:
                 ready_msg = f"🎙️ 就绪({mode_tag}) · 按住 Fn 说话，松开停止"
