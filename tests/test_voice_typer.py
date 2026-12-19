@@ -10,13 +10,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import streaming_asr as sa  # noqa: E402
+import text_postprocess as tp  # noqa: E402
 import voice_typer as vt  # noqa: E402
 
 
+def _make_pcm(seconds: float, amplitude: int = 1200, sample_rate: int = 16000) -> bytes:
+    n = int(seconds * sample_rate)
+    samples = array.array("h", [amplitude if (i % 2 == 0) else -amplitude for i in range(n)])
+    return samples.tobytes()
+
+
 def test_clean_transcript_strips_sensevoice_special_tags() -> None:
-    raw = "<|zh|><|NEUTRAL|><|Speech|><|woitn|>  今天下午两点  发版上线。  "
+    raw = "<|zh|><|NEUTRAL|><|Speech|><|woitn|><||>  今天下午两点  发版上线。  "
     assert vt.clean_transcript(raw) == "今天下午两点 发版上线。"
-    assert vt.clean_transcript("<|nospeech|>") == ""
+    assert vt.clean_transcript("<|nospeech|><||>") == ""
 
 
 def test_pcm_rms_and_wav_roundtrip() -> None:
@@ -42,14 +50,14 @@ def test_hotkey_hold_caps_lock_and_chord_cancellation() -> None:
     assert sm.on_key_down("char:c", 1.05) is None
     assert sm.hold_armed is False
     assert sm.check_hold_ready(1.5) is False
-    assert sm.on_key_up("char:c") is None
-    assert sm.on_key_up("caps_lock") is None
+    assert sm.on_key_up("char:c", 1.55) is None
+    assert sm.on_key_up("caps_lock", 1.60) is None
 
     assert sm.on_key_down("caps_lock", 2.0) is None
     assert sm.check_hold_ready(2.1) is False
     assert sm.check_hold_ready(2.3) is True
     assert sm.recording_mode == "hold"
-    assert sm.on_key_up("caps_lock") == "stop_hold"
+    assert sm.on_key_up("caps_lock", 2.8) == "stop_hold"
     assert sm.recording_mode is None
 
 
@@ -58,33 +66,68 @@ def test_hotkey_toggle_alt_tilde_ctrl_alt_space_and_esc_cancel() -> None:
     assert sm.on_key_down("alt_l", 0.0) is None
     assert sm.on_key_down("tilde", 0.05) == "toggle"
     assert sm.on_key_down("tilde", 0.1) is None
-    assert sm.on_key_up("tilde") is None
-    assert sm.on_key_up("alt_l") is None
+    assert sm.on_key_up("tilde", 0.12) is None
+    assert sm.on_key_up("alt_l", 0.15) is None
 
     assert sm.on_key_down("ctrl_l", 0.5) is None
     assert sm.on_key_down("alt_l", 0.55) is None
     assert sm.on_key_down("space", 0.6) == "toggle"
     assert sm.on_key_down("space", 0.65) is None
     sm.recording_mode = "toggle"
-    assert sm.on_key_up("space") is None
-    assert sm.on_key_up("alt_l") is None
-    assert sm.on_key_up("ctrl_l") is None
+    assert sm.on_key_up("space", 0.7) is None
+    assert sm.on_key_up("alt_l", 0.72) is None
+    assert sm.on_key_up("ctrl_l", 0.75) is None
 
     assert sm.on_key_down("esc", 1.0) == "cancel"
     assert sm.recording_mode is None
 
 
+def test_hotkey_macos_double_tap_right_option_toggle_and_single_tap_stop() -> None:
+    sm = vt.HotkeyStateMachine(
+        hold_key_name="alt_r",
+        hold_delay=0.20,
+        double_tap_toggle=True,
+        double_tap_window=0.36,
+    )
+    # Tap 1 (quick)
+    assert sm.on_key_down("alt_r", 1.00) is None
+    assert sm.on_key_up("alt_r", 1.08) is None
+    # Tap 2 (quick, within double-tap window) -> fires 'toggle' on release so modifier is already UP!
+    assert sm.on_key_down("alt_r", 1.22) is None
+    assert sm.on_key_up("alt_r", 1.30) == "toggle"
+
+    # Simulate app entering toggle mode
+    sm.recording_mode = "toggle"
+
+    # Single quick tap of alt_r while in toggle mode stops recording
+    assert sm.on_key_down("alt_r", 3.00) is None
+    assert sm.on_key_up("alt_r", 3.08) == "toggle"
+
+    # Dirty chord (alt_r + c) should NOT count as a quick tap
+    sm.recording_mode = None
+    assert sm.on_key_down("alt_r", 5.00) is None
+    assert sm.on_key_down("char:c", 5.04) is None
+    assert sm.on_key_up("char:c", 5.06) is None
+    assert sm.on_key_up("alt_r", 5.10) is None
+    assert sm.on_key_down("alt_r", 5.20) is None
+    assert sm.on_key_up("alt_r", 5.26) is None  # first clean tap only, no false double-tap
+
+
 def test_load_config_from_json_and_env(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("SILICONFLOW_API_KEY", "sk-env-demo")
     typer_cfg = tmp_path / "config.json"
-    typer_cfg.write_text(json.dumps({"auto_press_enter": True, "local_num_threads": 6}), encoding="utf-8")
+    typer_cfg.write_text(
+        json.dumps({"auto_press_enter": True, "local_num_threads": 6, "hold_key": "auto"}),
+        encoding="utf-8",
+    )
 
     cfg = vt.load_config(typer_cfg)
     assert cfg["siliconflow_api_key"] == "sk-env-demo"
     assert cfg["auto_press_enter"] is True
     assert cfg["local_num_threads"] == 6
-    assert cfg["hold_key"] == "caps_lock"
+    assert cfg["hold_key"] == vt.DEFAULT_HOLD_KEY
     assert cfg["asr_engine"] == "auto"
+    assert cfg["live_mode"] == sa.LIVE_MODE_DIFF_PATCH
 
 
 def test_pcm16_to_float32_samples_scaling() -> None:
@@ -94,3 +137,230 @@ def test_pcm16_to_float32_samples_scaling() -> None:
     assert abs(float(samples[0]) - 0.0) < 1e-6
     assert abs(float(samples[1]) - 0.5) < 1e-4
     assert abs(float(samples[2]) + 1.0) < 1e-6
+
+
+def test_strip_trailing_unstable_punct_preserves_internal_punctuation() -> None:
+    assert sa.strip_trailing_unstable_punct("今天天气不错。") == "今天天气不错"
+    assert sa.strip_trailing_unstable_punct("今天天气不错，我们去吃饭。 ") == "今天天气不错，我们去吃饭"
+    assert sa.strip_trailing_unstable_punct("Hello world!?...") == "Hello world"
+
+
+def test_compute_live_diff_and_safety_rails() -> None:
+    # Pure append
+    p1 = sa.compute_live_diff("我觉得", "我觉得今天")
+    assert (p1.backspaces, p1.insert_text, p1.new_typed) == (0, "今天", "我觉得今天")
+
+    # Small homophone tail revision ("在座" -> "在做")
+    p2 = sa.compute_live_diff("我现在在座", "我现在在做测试")
+    assert (p2.backspaces, p2.insert_text, p2.new_typed) == (1, "做测试", "我现在在做测试")
+
+    # Empty decode protection: never erase already typed text
+    p3 = sa.compute_live_diff("已经打出来的文字", "")
+    assert p3.is_noop and p3.new_typed == "已经打出来的文字"
+
+    # Safety rail: refuse large destructive rewrite > max_backspaces
+    p4 = sa.compute_live_diff("这是一段很长很长的已经输入的内容", "完全不同的幻觉文本", max_backspaces=6)
+    assert p4.is_noop and p4.new_typed == "这是一段很长很长的已经输入的内容"
+
+    # Zero-backspace mode
+    p5 = sa.compute_live_diff("我现在在座", "我现在在做测试", allow_backspace=False)
+    assert p5.is_noop
+
+
+def test_local_agreement_zero_backspace_tracker() -> None:
+    tr = sa.LocalAgreementTracker(holdback_chars=1)
+    assert tr.update("我觉得。") == ""
+    assert tr.update("我觉得今天。") == "我觉"        # LCP='我觉得' (3) - holdback 1 = '我觉'
+    assert tr.update("我觉得今天微信。") == "得今"      # LCP='我觉得今天' (5) - holdback 1 = '我觉得今'
+    assert tr.update("我觉得今天微信语音。") == "天微"  # LCP='我觉得今天微信' (7) - holdback 1 = '我觉得今天微'
+    assert tr.confirmed == "我觉得今天微"
+
+
+def test_streaming_session_diff_patch_pause_seal_and_finalize() -> None:
+    # Simulate 2 sentences separated by a 0.75s pause
+    state = sa.StreamingSessionState(
+        live_mode=sa.LIVE_MODE_DIFF_PATCH,
+        min_rms=75.0,
+        pause_commit_seconds=0.65,
+        can_inject_live=True,
+    )
+    scripted = iter([
+        "我觉得。",
+        "我觉得今天在座。",
+        "我觉得今天在做测试。",  # Pause seal -> commits punctuation & advances segment!
+        "第二句很流畅。",        # Finalize of 2nd sentence
+    ])
+
+    def fake_asr(pcm: bytes, sr: int) -> str:
+        return next(scripted)
+
+    # Step 1: 0.5s speech
+    pcm = _make_pcm(0.5, amplitude=1500)
+    state.observe_audio_energy(1500.0, 0.5)
+    out1 = state.process_partial(pcm, 0.5, fake_asr)
+    assert out1 is not None
+    assert (out1.patch.backspaces, out1.patch.insert_text) == (0, "我觉得")
+    assert out1.subtitle_live == "我觉得。"
+
+    # Step 2: 0.9s speech ("今天在座" -> no trailing period churn!)
+    pcm += _make_pcm(0.4, amplitude=1500)
+    state.observe_audio_energy(1500.0, 0.9)
+    out2 = state.process_partial(pcm, 0.9, fake_asr)
+    assert out2 is not None
+    assert (out2.patch.backspaces, out2.patch.insert_text) == (0, "今天在座")
+
+    # Step 3: 0.75s silence -> seals sentence 1, fixes "座" -> "做测试。"!
+    pcm += _make_pcm(0.75, amplitude=0)
+    state.observe_audio_energy(0.0, 1.0)
+    state.observe_audio_energy(0.0, 1.75)
+    out3 = state.process_partial(pcm, 1.75, fake_asr)
+    assert out3 is not None
+    assert out3.sealed_segment_text == "我觉得今天在做测试。"
+    assert (out3.patch.backspaces, out3.patch.insert_text) == (1, "做测试。")
+    assert state.typed_in_segment == ""
+    assert state.committed_text() == "我觉得今天在做测试。"
+
+    # Step 4: speak sentence 2 and stop immediately
+    pcm += _make_pcm(0.6, amplitude=1400)
+    state.observe_audio_energy(1400.0, 2.35)
+    fin = state.finalize(pcm, fake_asr)
+    assert (fin.patch.backspaces, fin.patch.insert_text) == (0, "第二句很流畅。")
+    assert fin.subtitle_committed == "我觉得今天在做测试。第二句很流畅。"
+
+
+def test_streaming_session_subtitle_only_flushes_sealed_segments_on_finalize() -> None:
+    state = sa.StreamingSessionState(
+        live_mode=sa.LIVE_MODE_SUBTITLE_ONLY,
+        min_rms=75.0,
+        pause_commit_seconds=0.6,
+        can_inject_live=False,
+    )
+    scripted = iter(["第一句实时字幕。", "第一句实时字幕。"])
+
+    def fake_asr(pcm: bytes, sr: int) -> str:
+        return next(scripted)
+
+    pcm = _make_pcm(0.6, amplitude=1500)
+    state.observe_audio_energy(1500.0, 0.6)
+    out1 = state.process_partial(pcm, 0.6, fake_asr)
+    assert out1 is not None and out1.patch.is_noop and out1.subtitle_live == "第一句实时字幕。"
+
+    # Pause seals segment 1 without injecting prematurely
+    pcm += _make_pcm(0.7, amplitude=0)
+    state.observe_audio_energy(0.0, 0.7)
+    state.observe_audio_energy(0.0, 1.4)
+    out2 = state.process_partial(pcm, 1.4, fake_asr)
+    assert out2 is not None and out2.patch.is_noop
+    assert state.unflushed_committed == ["第一句实时字幕。"]
+
+    # User stops during silence -> finalize MUST flush the sealed segment!
+    fin = state.finalize(pcm, lambda b, sr: "")
+    assert (fin.patch.backspaces, fin.patch.insert_text) == (0, "第一句实时字幕。")
+    assert fin.subtitle_committed == "第一句实时字幕。"
+
+
+def test_find_quiet_split_offset_locates_silence_valley() -> None:
+    loud = _make_pcm(1.0, amplitude=2500)
+    quiet = _make_pcm(0.2, amplitude=10)
+    loud2 = _make_pcm(0.25, amplitude=2500)
+    pcm = loud + quiet + loud2
+    offset = sa.find_quiet_split_offset(pcm, sample_rate=16000, search_tail_seconds=0.8)
+    # Offset must land inside the quiet valley [len(loud), len(loud)+len(quiet)]
+    assert len(loud) <= offset <= len(loud) + len(quiet)
+
+
+def test_polish_transcript_tone_and_punctuation() -> None:
+    # Flat-intonation question upgraded to '？'
+    txt1, mood1 = vt.polish_transcript_tone("<|zh|><|NEUTRAL|>在Mac上能装吗。")
+    assert txt1 == "在Mac上能装吗？" and mood1 == "NEUTRAL"
+
+    txt2, mood2 = vt.polish_transcript_tone("<|zh|><|NEUTRAL|>这个方案行不行。")
+    assert txt2 == "这个方案行不行？" and mood2 == "NEUTRAL"
+
+    # Surprised / Angry emotion upgrades trailing '。' to '！'
+    txt3, mood3 = vt.polish_transcript_tone("<|zh|><|SURPRISED|>本地推理居然只要四十毫秒。")
+    assert txt3 == "本地推理居然只要四十毫秒！" and mood3 == "SURPRISED"
+
+    # Declarative sentences MUST NOT be turned into questions
+    txt4, _ = vt.polish_transcript_tone("<|zh|><|NEUTRAL|>好吧，我知道为什么了。")
+    assert txt4 == "好吧，我知道为什么了。"
+
+    # Existing question mark preserved even if emotion is SURPRISED
+    txt5, _ = vt.polish_transcript_tone("<|zh|><|SURPRISED|>真的可以这么快吗？")
+    assert txt5 == "真的可以这么快吗？"
+
+
+def test_hotkey_macos_fn_hold_and_release() -> None:
+    sm = vt.HotkeyStateMachine(hold_key_name="fn", hold_delay=0.20, double_tap_toggle=False)
+    assert sm.on_key_down("fn", 1.00) is None
+    assert sm.check_hold_ready(1.10) is False
+    assert sm.check_hold_ready(1.22) is True
+    assert sm.recording_mode == "hold"
+    assert sm.on_key_up("fn", 2.50) == "stop_hold"
+    assert sm.recording_mode is None
+
+    # Chord Fn + arrow/key cancels voice hold cleanly
+    assert sm.on_key_down("fn", 3.00) is None
+    assert sm.on_key_down("char:c", 3.05) is None
+    assert sm.check_hold_ready(3.50) is False
+
+
+def test_remove_spoken_fillers_and_preserve_real_words() -> None:
+    assert tp.remove_spoken_fillers("嗯，那个，我觉得这个方案不错。") == "我觉得这个方案不错。"
+    assert tp.remove_spoken_fillers("呃就是说，明天下午两点开会。") == "明天下午两点开会。"
+    assert tp.remove_spoken_fillers("然后呢，我们先把接口，嗯，先联调一下。") == "我们先把接口，先联调一下。"
+    assert tp.remove_spoken_fillers("就是就是这样子。") == "就是这样子。"
+    # Real demonstrative pronouns & intentional short replies MUST be preserved!
+    assert tp.remove_spoken_fillers("请帮我打开那个文件。") == "请帮我打开那个文件。"
+    assert tp.remove_spoken_fillers("嗯。") == "嗯。"
+
+
+def test_custom_replacements_and_cjk_english_spacing() -> None:
+    rep = {"森斯语音": "SenseVoice", "安提格拉维蒂": "Antigravity"}
+    res = tp.postprocess_transcript(
+        "嗯，森斯语音在Mac上耗时50ms，配合安提格拉维蒂用https://github.com/henuzzw很顺滑。",
+        remove_fillers=True,
+        cjk_spacing=True,
+        replacements=rep,
+        is_final=True,
+    )
+    assert res.text == "SenseVoice 在 Mac 上耗时 50ms，配合 Antigravity 用 https://github.com/henuzzw 很顺滑。"
+    assert res.command is None
+
+
+def test_voice_commands_high_precision() -> None:
+    # Trailing newline command
+    r1 = tp.parse_voice_command("第一点已经完成，换行。")
+    assert r1.text == "第一点已经完成\n" and r1.command == "newline"
+
+    # Standalone newline
+    r2 = tp.parse_voice_command("换行")
+    assert r2.text == "\n" and r2.command == "newline"
+
+    # Trailing send command
+    r3 = tp.parse_voice_command("好的收到，直接发送。")
+    assert r3.text == "好的收到" and r3.command == "send"
+
+    # Standalone undo command
+    r4 = tp.parse_voice_command("撤销上一句。")
+    assert r4.text == "" and r4.command == "undo_last"
+
+    # Ordinary sentences containing command keywords MUST NOT trigger!
+    r5 = tp.parse_voice_command("我等一下要发送一封邮件给老板。")
+    assert r5.text == "我等一下要发送一封邮件给老板。" and r5.command is None
+
+    r6 = tp.parse_voice_command("帮我看看这里需不需要换行显示。")
+    assert r6.text == "帮我看看这里需不需要换行显示。" and r6.command is None
+
+
+def test_save_user_prefs_never_leaks_api_keys(tmp_path: Path) -> None:
+    cfg = dict(vt.DEFAULT_SETTINGS)
+    cfg["siliconflow_api_key"] = "sk-secret-1"
+    cfg["ai_polish_api_key"] = "sk-secret-2"
+    cfg["remove_fillers"] = False
+    out_path = tmp_path / "config.json"
+    vt.save_user_prefs(cfg, out_path)
+    saved = json.loads(out_path.read_text(encoding="utf-8"))
+    assert "siliconflow_api_key" not in saved
+    assert "ai_polish_api_key" not in saved
+    assert saved["remove_fillers"] is False

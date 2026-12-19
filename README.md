@@ -1,52 +1,92 @@
 # 🎙️ SenseVoice Hotkey Typer
 
-**超轻量、纯离线、0.1 秒级 Windows 全局快捷键语音输入小工具**  
-基于阿里开源 **`SenseVoiceSmall`（int8 量化 ONNX，仅 228 MB）** + `sherpa-onnx` 本地推理引擎（支持 SiliconFlow 云端 API 自动降级），在微信、钉钉、VS Code、Antigravity、Chrome、Word 等**任意输入框**按住快捷键说话，松手瞬间上屏！
+**超轻量、纯离线、实时字幕 + 边说边写、跨平台（macOS & Windows）全局快捷键语音输入工具**  
+基于阿里开源 **`SenseVoiceSmall`（int8 量化 ONNX，仅 228 MB）** + `sherpa-onnx` 本地推理引擎（支持 SiliconFlow 云端 API 自动降级），在微信、飞书、钉钉、VS Code、Antigravity、Cursor、Chrome、终端等**任意输入框**里像微信语音输入一样**实时显示字幕 + 边说边出字**，彻底摆脱微信/云端语音输入的延迟与排队抖动！
 
 ---
 
-## ⚡ 核心亮点与实测数据
+## ✨ v2 新增核心升级（macOS 原生适配 + 实时字幕 & 逐字边说边写）
 
-> 测试环境：Windows 11 · Intel Core Ultra 7 356H（仅用 4 核 CPU 线程，无需独立显卡）
-
-| 实测语音时长 | 识别字数 | 本地推理耗时 | 实测实时倍率 | 对比免费云端晚高峰 |
-| :---: | :---: | :---: | :---: | :---: |
-| 2.3 秒 | 7 字 | **`0.04 秒`**（40ms） | 58× 实时 | 26.23 秒（排队抖动） |
-| 6.4 秒 | 26 字 | **`0.10 秒`**（100ms） | 64× 实时 | 13.31 秒 |
-| 10.9 秒 | 41 字 | **`0.15 秒`**（150ms） | 65× 实时 | 26.07 秒 |
-
-- **松手即上屏（~0.1s）**：彻底告别免费云端接口晚高峰 10~26 秒的 P99 长尾排队抖动，断网、公司内网、弱网环境照样秒出字。
-- **极致轻量（仅 ~250 MB）**：量化模型单文件 `228 MB` + 推理运行库 `21 MB`，内存常驻约 `350 MB`，不挑显卡，普通轻薄本 CPU 轻松跑满 50×+ 实时。
-- **任意软件通吃，不抢焦点**：
-  - 底部悬浮声波胶囊采用 Win32 `WS_EX_NOACTIVATE`，弹出时不抢走输入框光标；
-  - 采用 Win32 原生 `GetAsyncKeyState` 监听 + 计划任务 `Highest` 权限，**完美穿透管理员权限窗口（如以管理员运行的 IDE / 终端）**，不被 Windows UIPI 拦截；
-  - 粘贴上屏后自动延迟还原原有剪贴板内容，绝不覆盖你刚复制的代码或文字。
-- **笔记本全键盘友好（无需右 Ctrl）**：
-  - 单键长按 **`CapsLock`** 说话，松开自动上屏并自动复原大写锁定灯（短按 `<0.2s` 仍正常切换大小写）；
-  - 长段口述支持 **`Alt + ~`**（左手单手秒按）或 **`Ctrl + Alt + Space`** 开关录音；
-  - 录音中随时按 **`Esc`** 取消不上屏。
-- **双引擎无感兜底**：优先本地离线推理；若未下载本地模型，或手动在托盘切换，可自动无缝走 [SiliconFlow](https://siliconflow.cn) 免费 `SenseVoiceSmall` API。
-
----
-
-## 🤖 一键 AI 助手安装提示词（推荐）
-
-如果你正在使用 **Antigravity / Cursor / Claude Code / Codex / Windsurf** 等 AI 编程助手，**直接复制下方整段提示词发给 AI**，它会自动帮你完成克隆、建虚拟环境、拉取 228 MB 本地模型、配置开机自启并跑通麦克风自检：
-
-````markdown
-请帮我把开源项目 `https://github.com/henuzzw/sensevoice-hotkey-typer` 安装到我当前电脑上，并配置为开机自启的本地极速语音输入工具。请按以下步骤自动执行并验证每一步：
-
-1. 检查本地是否已安装 Python 3.10+（推荐 3.11–3.14），将仓库 clone 到合适目录（如 Windows 下的 `D:\tools\sensevoice-hotkey-typer` 或当前工作目录旁）。
-2. 在项目目录下创建独立的 Python 虚拟环境 `.venv`，安装 `requirements.txt` 中的全部依赖（`sounddevice`、`sherpa-onnx`、`numpy`、`httpx`、`pystray`、`pillow`、`pynput`）。
-3. 运行 `.\download_model.ps1`（国内镜像优先从 `hf-mirror.com` 下载 `SenseVoiceSmall` int8 ONNX 模型 `model.int8.onnx` 与 `tokens.txt` 到 `models/sense-voice-int8/`，约 228 MB）。
-4. 运行 `.\.venv\Scripts\python.exe voice_typer.py --self-check` 验证默认麦克风采集与本地 ONNX 推理延迟（确认加载成功且推理耗时 < 0.3s）。
-5. 如果当前是 Windows 系统，运行 `.\install_autostart_windows.ps1` 注册高权限（`RunLevel Highest`，确保可穿透管理员权限 IDE）开机自启计划任务并立即启动；检查 `logs/voice_typer.log` 确认出现 `本地 SenseVoiceSmall ONNX 预热完成` 与 `admin=True`。
-6. 最后向我汇报实测麦克风设备名、本地推理耗时、以及快捷键用法（按住 `CapsLock` 说话松开上屏 / `Alt + ~` 或 `Ctrl + Alt + Space` 开关长录 / `Esc` 取消）。
-````
+- **🍎 完整原生 macOS 适配（Apple Silicon M1/M2/M3/M4 极速运行）**：
+  - 原生 Cocoa **`NSPanel (NonActivatingPanel)` 双行玻璃悬浮实时字幕胶囊**：置顶悬浮且 100% 不抢输入框焦点、全屏应用上方可见、鼠标点击穿透；
+  - 原生 macOS 顶部状态栏 **`NSStatusBar`**（无 Dock 图标、彻底避开 `pystray` + `Tkinter` 在 macOS 的主线程冲突）；
+  - 原生 **`Quartz` 高频快捷键监听 + `NSPasteboard` 瞬时标记（`org.nspasteboard.TransientType`）**：完美兼容微信 Mac（Qt/AppKit）、Electron、VS Code、Antigravity，且绝不污染 Raycast / Alfred / Maccy 剪贴板历史；
+  - 针对 Mac 键盘专门优化的 **按住 `Fn (🌐)` 开始说话，松开 `Fn` 停止**（按住期间自动切换零回删安全实时边说边写，规避 Mac `Fn+Backspace` 变前向删除的暗坑；长段口述另备 `Option + ~` 开关）；Windows 保持 **长按 `CapsLock` 说话、松开停止**。
+- **💬 实时悬浮字幕 + 逐字边说边写（4 种模式托盘一键切换）**：
+  - **⚡ 逐字边说边写（`diff_patch`，默认，最像微信语音输入）**：每 ~280ms 增量本地推理，底部悬浮胶囊实时滚动双色字幕（白色已定稿 + 蓝色实时尾字），同时往光标处边说边出字；自动暂扣尾标点防止闪烁、停顿 0.65s 自动封口补标点并切段、12s 静音谷值自动切窗，**无静音强制断麦**，支持边说边停顿思考长达 5 分钟；
+  - **🛡️ 稳妥前缀边说边写（`stable_prefix`，零回删）**：基于 LocalAgreement-2 稳定前缀算法，只写已连续确认的字符，绝不发 Backspace，适合 Vim / 终端 / 代码编辑器；
+  - **💬 仅悬浮实时字幕 + 松手整句上屏（`subtitle_only`）**：说话时实时看字幕确认识别准确度，松手瞬间一次性上屏；
+  - **🚀 经典极速整句（`off`）**：零流式开销，松手 0.04~0.15s 一把上屏。
+- **✨ 对标微信输入法（WeType）的 6 项零负载语音增强（全部可一键开关）**：
+  - **🧹 口语顺滑去口水词**：自动滤掉句首/停顿处的「嗯、呃、啊、那个，、就是说，」及结巴重复，保护正常词句（如「打开那个文件」绝不误删）；
+  - **🔤 中英混排自动加空格（盘古之白）**：自动将 `在Mac上耗时50ms` 排版为 `在 Mac 上耗时 50ms`（完整保护 URL / 邮箱）；
+  - **🗣️ 轻量语音指令**：句尾说「**换行**」自动插入换行符（在微信里不误发消息）、说「**发送**」直接回车发送、独立说「**撤销上一句**」自动撤回上一句；
+  - **📖 零门槛个人纠偏词库**：在 `config.json` 的 `custom_replacements` 里按需添加 `{"错词": "正词"}`，0ms 自动修正专有名词/人名；
+  - **🕒 最近 15 条语音历史子菜单**：状态栏随时一键复制/找回最近 15 句识别结果（< 100 KB 内存）；
+  - **✨ AI 一键润色 / 改写（默认关，按需云端 0 本地负载）**：复用免费 SiliconFlow `Qwen2.5-7B-Instruct`（也兼容任意 OpenAI / 本地 Ollama 接口），支持菜单栏一键润色上次口述内容写入剪贴板，或写长邮件时临时开启自动润色。
+- **🛡️ 工程级安全护栏与贴心细节**：
+  - **智能语气与标点识别**：依托 `SenseVoiceSmall` 原生声学标点 + ITN + 情感标签（`<|SURPRISED|>` / `<|ANGRY|>` / `<|HAPPY|>`）+ 高精度中文疑问尾词增强，自动补齐 `？` / `！` / `，` / `。` 与数字格式；
+  - **未在输入框时自动写入剪贴板**：macOS 通过 `AXUIElement` 自动检测当前光标是否在可编辑文本框内；若你在桌面、Finder、PDF 或未点进聊天框时说话，自动跳过粘贴（零报错提示音）并直接把定稿文字写入系统剪贴板，随手 `Cmd+V` 即可；
+  - 自动检测焦点窗口切换（说话途中切去别的软件自动停止回删，绝不误删别的窗口内容）；
+  - 单次最大回删字数上限保护（`max_live_backspaces=12`），防噪音幻觉误删；
+  - 按 `Esc` 取消录音时自动撤回本句未封口的实时文字并无损还原原剪贴板。
 
 ---
 
-## 🛠️ 手动安装步骤（Windows 10 / 11）
+## ⚡ 实测速度对比
+
+> 本地推理只需 4 核 CPU，无需独显，内存常驻约 `350 MB`
+
+| 平台 / 设备 | 语音时长 | 本地推理耗时 | 实测实时倍率 | 对比云端/微信输入 |
+| :--- | :---: | :---: | :---: | :---: |
+| **macOS · Apple M2**（MacBook Air 16GB） | 0.6s ~ 3.0s 实时滑窗 | **`0.02 ~ 0.05 秒`** | 50× ~ 60× 实时 | 边说边出字（~0.3s 刷新），零网络延迟 |
+| **macOS · Apple M2**（MacBook Air 16GB） | 6.5 秒（26 字含问句） | **`0.13 秒`**（131ms） | 49.5× 实时 | 自动 ITN（2点）+ 自动加逗号/问号 |
+| **Windows 11 · Intel Ultra 7 356H** | 2.3 秒（7 字） | **`0.04 秒`**（40ms） | 58× 实时 | 对比晚高峰免费云端 26.23 秒排队抖动 |
+| **Windows 11 · Intel Ultra 7 356H** | 10.9 秒（41 字） | **`0.15 秒`**（150ms） | 65× 实时 | 对比晚高峰免费云端 26.07 秒 |
+
+---
+
+## 🍎 macOS 安装与使用指南
+
+### 1. 克隆仓库并安装依赖（推荐 Python 3.11 / 3.12）
+```bash
+git clone https://github.com/henuzzw/sensevoice-hotkey-typer.git
+cd sensevoice-hotkey-typer
+
+# 若系统仅有 Python 3.9，推荐先装 Homebrew Python 3.12：
+# brew install python@3.12
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+### 2. 下载本地量化模型（仅 228 MB，自动优先国内镜像）
+```bash
+./download_model.sh
+```
+
+### 3. 运行一键自检（麦克风 + 权限 + 本地滑窗推理测速）
+```bash
+.venv/bin/python voice_typer.py --self-check
+```
+
+### 4. 启动 & 注册开机自启（LaunchAgent）
+```bash
+# 注册开机自启并立即后台运行（顶部状态栏会出现绿色麦克风图标）
+./install_autostart_macos.sh
+```
+或者前台试跑一次：
+```bash
+.venv/bin/python voice_typer.py
+```
+
+### 5. macOS 必开的 2 个系统权限（仅首次）
+1. **麦克风**：首次启动时系统会自动弹窗，点「允许」即可；
+2. **辅助功能（自动粘贴 & 实时上屏）**：前往 `系统设置 → 隐私与安全性 → 辅助功能`，勾选你的终端（或 `.venv/bin/python` 对应的 Python 可执行文件）——也可直接点击顶部状态栏麦克风菜单里的 **「🔐 辅助功能权限检查 / 打开设置」** 一键直达！
+   - 若快捷键无响应，请同时在 **「输入监控」** 中勾选对应终端 / Python。
+
+---
+
+## 🪟 Windows 10 / 11 安装指南
 
 ### 1. 克隆仓库并安装依赖
 ```powershell
@@ -57,96 +97,87 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-### 2. 下载本地量化模型（仅 228 MB，默认走国内高速镜像）
+### 2. 下载本地量化模型（228 MB，默认走国内镜像）
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\download_model.ps1
 ```
-> 若你只想纯云端运行（0 磁盘占用），可跳过此步，复制 `config.example.json` 为 `config.json` 并填入免费 SiliconFlow API Key（或设置环境变量 `SILICONFLOW_API_KEY`）。
 
-### 3. 运行一键自检（麦克风 + 推理测速）
+### 3. 自检并注册管理员权限开机自启（穿透管理员 IDE）
 ```powershell
 .\.venv\Scripts\python.exe voice_typer.py --self-check
-```
-
-### 4. 启动 & 注册开机自启（推荐）
-```powershell
-# 注册 Windows 计划任务（开机自启 + 脱离终端后台驻留 + 穿透管理员窗口）并立即启动
 powershell -ExecutionPolicy Bypass -File .\install_autostart_windows.ps1
-```
-或者仅手动前台试跑一次：
-```powershell
-.\.venv\Scripts\python.exe voice_typer.py
 ```
 
 ---
 
-## ⌨️ 快捷键与系统托盘用法
+## ⌨️ 快捷键用法（macOS & Windows）
 
-| 操作方式 | 快捷键 | 适用场景 |
+### 🍎 macOS 快捷键（默认）
+| 操作方式 | 快捷键 | 体验效果 |
 | :--- | :--- | :--- |
-| **按住说话，松开上屏** | 按住 **`CapsLock`**（≥ 0.2s） | 日常短句秒发；松手自动复原大写灯，短按仍正常切大小写 |
-| **左手单手开关长录** | **`Alt + ~`**（Esc 下方波浪号键） | 口述一整段话/写文档，按一下开始、说完再按一下上屏 |
-| **通用组合开关长录** | **`Ctrl + Alt + Space`** | 备选免手按开关（与 `Alt + ~` 等效） |
-| **取消本次录音** | **`Esc`** | 说错了不想上屏，随时按 Esc 立即丢弃 |
+| **按住说话，松开停止（主力）** | **按住 `Fn (🌐)`**（≥ 0.2s）说话，**松开 `Fn`** 停止 | 底部双色悬浮字幕实时滚动 + 零回删安全实时边说边写，松手瞬间定稿补标点（建议在 `系统设置 → 键盘 → 按下 🌐 键时` 设为「无操作」，避免系统弹窗干扰） |
+| **免手按开关长录（备选）** | **`Option + ~`** 或 **`Ctrl + Option + Space`** | 按一下开始、再按一下停止（无静音自动断麦，想停顿思考多久都可以） |
+| **取消本次录音** | **`Esc`** | 立即取消，并自动撤回当前未封口的实时文字 |
 
-**右下角绿色麦克风托盘右键菜单**：
-- `🎙️ 开始 / 停止语音输入`（点击即可开关）
-- `📋 复制上次识别文本`（万一刚才光标没点在输入框里，一键找回）
-- `🚀 优先本地 SenseVoice 极速识别`（可随时切换本地极速 / 云端 SiliconFlow）
-- `↩️ 上屏后自动按回车发送`（聊微信/钉钉想要说完自动发送可勾选）
-- `🔔 录音提示音`（可静音关闭滴声）
-- `📂 打开日志目录`（查看每次识别的毫秒级耗时日志 `logs/voice_typer.log`）
+### 🪟 Windows 快捷键（默认）
+| 操作方式 | 快捷键 | 体验效果 |
+| :--- | :--- | :--- |
+| **长按说话，松开停止（主力）** | **长按 `CapsLock`**（≥ 0.2s）说话，**松开 `CapsLock`** 停止 | 实时字幕 + 边说边写，松手定稿并自动复原大写灯（短按 `<0.2s` 仍正常切大小写） |
+| **左手单手开关长录** | **`Alt + ~`** 或 **`Ctrl + Alt + Space`** | 免手按长段口述，按一下开始、再按一下定稿 |
+| **取消本次录音** | **`Esc`** | 取消并撤回未封口实时文字 |
+
+---
+
+## 🤖 一键 AI 助手安装提示词（macOS / Windows 通用）
+
+直接把下面整段提示词发给 **Antigravity / Cursor / Claude Code / Codex**：
+
+````markdown
+请帮我把开源项目 `https://github.com/henuzzw/sensevoice-hotkey-typer` 安装到我当前电脑上，并配置为开机自启的本地实时字幕语音输入工具。请按以下步骤自动执行并验证每一步：
+
+1. 检查本地是否已安装 Python 3.10+（推荐 3.12；macOS 若缺可用 `brew install python@3.12`），将仓库 clone 到合适目录。
+2. 在项目目录下创建独立的 Python 虚拟环境 `.venv`，安装 `requirements.txt` 中的全部依赖（macOS 自动装 Cocoa/Quartz/ApplicationServices 原生绑定，Windows 自动装 pystray/pynput）。
+3. 下载 228 MB `SenseVoiceSmall` int8 ONNX 模型到 `models/sense-voice-int8/`（macOS 运行 `./download_model.sh`，Windows 运行 `.\download_model.ps1`）。
+4. 运行 `.venv/bin/python voice_typer.py --self-check`（Windows 用 `.\.venv\Scripts\python.exe`）验证麦克风采集与 0.6s/3.0s 本地 ONNX 滑窗推理延迟。
+5. 注册开机自启并立即启动（macOS 运行 `./install_autostart_macos.sh`，Windows 运行 `.\install_autostart_windows.ps1`），检查 `logs/voice_typer.log` 确认模型预热成功。
+6. 向我汇报实测麦克风设备名、本地推理耗时、权限状态与快捷键用法（macOS：双击右 Option 实时边说边写 / 长按右 Option 实时字幕松手上屏；Windows：长按 CapsLock / Alt+~）。
+````
 
 ---
 
 ## ⚙️ 自定义配置（可选）
 
-复制 `config.example.json` 为 `config.json`（已被 `.gitignore` 忽略，绝不泄露 Key）即可按需修改：
+复制 `config.example.json` 为 `config.json`（已被 `.gitignore` 忽略）按需调整：
 
 ```json
 {
   "asr_engine": "auto",
   "local_num_threads": 4,
-  "hold_key": "caps_lock",
-  "hold_delay_seconds": 0.20,
-  "min_duration_seconds": 0.30,
-  "max_duration_seconds": 180.0,
+  "hold_key": "auto",
+  "double_tap_toggle": true,
+  "live_mode": "diff_patch",
+  "stream_interval_ms": 280,
+  "pause_commit_seconds": 0.65,
+  "max_segment_seconds": 12.0,
+  "max_live_backspaces": 12,
+  "cancel_erases_live_text": true,
+  "typing_method": "clipboard",
   "min_rms": 75.0,
   "auto_press_enter": false,
   "restore_clipboard": true,
   "play_beeps": true,
-  "show_hud": true,
-  "siliconflow_api_key": ""
+  "show_hud": true
 }
 ```
-- 习惯用右 Ctrl 按住说话的台式机用户，把 `"hold_key"` 改为 `"ctrl_r"` 重启即可（内置组合键防误触，`Ctrl_R + C/V` 绝不误触发）。
-- 环境较吵时可将 `"min_rms"` 适当调高（如 `120`）；深夜轻声说话可调低至 `50`。
+
+- `live_mode`：`"diff_patch"`（逐字边说边写）/ `"stable_prefix"`（零回删前缀边说边写）/ `"subtitle_only"`（仅悬浮字幕 + 松手整句）/ `"off"`（经典 0.1s 整句）。
+- `hold_key`：`"auto"` 自动选择（macOS 为 `fn`，Windows 为 `caps_lock`）；也可改为 `alt_r` / `cmd_r` / `ctrl_r` / `caps_lock`。
+- `typing_method`：默认 `"clipboard"`（带 macOS `TransientType` 瞬时标记，100% 兼容微信 Mac / Qt / Electron 且不污染剪贴板历史）；也可试 `"unicode"` 直写模式。
 
 ---
-
-## 🏗️ 工程与架构设计笔记
-
-本项目在真实 Windows 日常高频使用中逐一踩平了 5 个典型工程坑：
-1. **消灭云端 P99 长尾抖动**：免费云端共享 GPU 在晚高峰会出现 `0.8s ↔ 26s` 剧烈抖动；通过 `sherpa-onnx` 常驻内存预热 `SenseVoiceSmall int8`，将 P50/P99 双双拉平至 **`0.04~0.15s`**。
-2. **穿透 Windows UIPI 权限隔离**：以管理员身份运行 IDE/终端时，普通权限进程无法捕获全局热键或执行 `SendInput`；通过计划任务 `RunLevel Highest` + `Interactive` 彻底打通全窗口输入。
-3. **摆脱 `WH_KEYBOARD_LL` 钩子静默失效**：在 Windows 端直接使用原生 Win32 `GetAsyncKeyState` 高频轮询，避免钩子超时被系统静默卸载及跨 Python 版本兼容问题。
-4. **悬浮胶囊零抢焦点**：Tkinter 窗口注入 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` 并使用 `SW_SHOWNOACTIVATE` 显示，弹窗瞬间光标始终留在原输入框。
-5. **剪贴板无损上屏**：写剪贴板前先备份旧文本，合成 `Ctrl + V` 后异步检查并还原用户原剪贴板，兼容微信/钉钉/Electron/浏览器等全平台中文输入法环境。
-
----
-
-## ❓ 常见问题（FAQ）
-
-- **Q：卸载或释放空间怎么操作？**  
-  删除 `models/` 文件夹即可立刻释放 228 MB；运行 `Unregister-ScheduledTask -TaskName VoiceReviewSenseVoiceTyper -Confirm:$false` 即可取消开机自启。
-- **Q：在管理员运行的 IDE 里按快捷键没反应？**  
-  请确保是通过 `install_autostart_windows.ps1`（`RunLevel Highest`）或管理员终端启动，在 `logs/voice_typer.log` 中确认 `admin=True`。
-- **Q：说话声音较小提示「未检测到清晰人声」？**  
-  在 `config.json` 中把 `min_rms` 调低到 `45` 或在系统声音设置中适当调高麦克风增益。
 
 ## 🙏 致谢（底层开源项目）
 
-本项目上层桌面交互、快捷键状态机、无抢焦点悬浮窗、Win32 剪贴板无损粘贴与自动化脚本为原创编写，底层语音识别与离线推理依托以下优秀开源项目：
 - [FunAudioLLM/SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（阿里通义实验室开源多语言语音理解模型）
 - [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（高性能跨平台离线 ONNX 语音推理框架）
 

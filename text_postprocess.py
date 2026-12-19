@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Any
+
+import httpx
+
+DEFAULT_AI_POLISH_URL = "https://api.siliconflow.cn/v1/chat/completions"
+DEFAULT_AI_POLISH_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+DEFAULT_AI_POLISH_PROMPT = (
+    "你是专业的中文语音口述润色助手。请将用户的口语转写文本润色为自然、简洁、通顺的书面表达："
+    "修正明显同音错别字、理顺语序、补全合适标点，但必须严格忠实原意，不要扩写、不要解释、不要加前缀或引号，直接输出润色后的最终正文。"
+)
+
+# Sentence-initial spoken fillers (only stripped when followed by pause/comma or clearly pure interjection)
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:"
+    r"(?:嗯+|呃+|额+|啊+|哦+|唔+)[，,、\s]*"
+    r"|(?:那个|就是说|然后呢|怎么说呢|其实吧|那什么)[，,、\s]+"
+    r")+"
+)
+
+# Mid-sentence standalone fillers explicitly bounded by commas/pauses (never touches real words like "打开那个文件")
+_MID_FILLER_RE = re.compile(
+    r"([，,；;。！？])\s*(?:嗯+|呃+|额+|唔+|那个|就是说|怎么说呢|然后呢)\s*([，,、])"
+)
+
+# Repeated consecutive oral stutters: "就是就是" -> "就是", "那个那个" -> "那个"
+_STUTTER_REPEAT_RE = re.compile(r"(就是|然后|但是|所以|因为|其实|如果|我觉得)\1+")
+
+# CJK <-> ASCII Latin/digit Pangu spacing (protects URLs and stays clear of punctuation)
+_URL_TOKEN_RE = re.compile(
+    r"(https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+|www\.[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+|[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+)"
+)
+_CJK_TO_ASCII_RE = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9])")
+_ASCII_TO_CJK_RE = re.compile(r"([A-Za-z0-9])([\u4e00-\u9fff])")
+_MULTISPACE_RE = re.compile(r"[ \t]{2,}")
+
+# Standalone or cleanly paused trailing voice commands (high-precision to prevent false triggers)
+_STANDALONE_UNDO_RE = re.compile(r"^(?:撤销上一句|撤回上一句|删掉上一句)[。！？.!?]?$")
+_STANDALONE_NEWLINE_RE = re.compile(r"^(?:换行|换一行)[。！？.!?]?$")
+_TRAILING_NEWLINE_RE = re.compile(r"[，,。.\s]+(?:换行|换一行)[。！？.!?]?$")
+_STANDALONE_SEND_RE = re.compile(r"^(?:发送|直接发送|发送消息|回车发送)[。！？.!?]?$")
+_TRAILING_SEND_RE = re.compile(r"[，,。.\s]+(?:直接发送|回车发送|发送消息)[。！？.!?]?$")
+# Also allow concise "，发送。" when explicitly separated by comma/period at the end
+_TRAILING_SHORT_SEND_RE = re.compile(r"[，,。.\s]+发送[。.]?$")
+
+
+@dataclass(frozen=True)
+class PostprocessResult:
+    text: str
+    command: str | None = None  # "newline" | "send" | "undo_last" | None
+
+
+def remove_spoken_fillers(text: str) -> str:
+    """
+    WeChat-IME style oral smoothing:
+    Removes meaningless spoken fillers ("嗯、呃、啊、那个，、就是说，") and stutter repeats
+    while strictly preserving meaningful pronouns/phrases like "打开那个文件" or "好啊".
+    """
+    if not text:
+        return ""
+    out = text.strip()
+    # Keep stripping leading fillers until stable (e.g. "嗯，那个，我觉得..." -> "我觉得...")
+    prev = None
+    while prev != out:
+        prev = out
+        out = _LEADING_FILLER_RE.sub("", out).lstrip("，,、 ")
+    # Remove comma-bounded mid-sentence fillers
+    prev = None
+    while prev != out:
+        prev = out
+        out = _MID_FILLER_RE.sub(r"\1", out)
+    # Collapse consecutive stutters
+    out = _STUTTER_REPEAT_RE.sub(r"\1", out)
+    # Remove orphan leading punctuation left behind after cleanup
+    out = out.lstrip("，,、 ")
+    # Never delete the entire utterance if only punctuation remains (e.g. intentional short reply "嗯。")
+    if not out or not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in out):
+        return text.strip()
+    return out
+
+
+def apply_custom_replacements(text: str, replacements: dict[str, str] | None) -> str:
+    """Apply user-defined hotword / homophone corrections (longest key first, 0ms cost)."""
+    if not text or not replacements:
+        return text
+    pairs = [(str(k), str(v)) for k, v in replacements.items() if k]
+    if not pairs:
+        return text
+    pairs.sort(key=lambda kv: len(kv[0]), reverse=True)
+    out = text
+    for src, dst in pairs:
+        if src.isascii():
+            out = re.sub(re.escape(src), lambda _m, rep=dst: rep, out, flags=re.IGNORECASE)
+        else:
+            out = out.replace(src, dst)
+    return out
+
+
+def format_cjk_english_spacing(text: str) -> str:
+    """
+    Insert clean Pangu spacing between Chinese characters and English words/numbers
+    (e.g. '在Mac上耗时50ms' -> '在 Mac 上耗时 50ms'), while preserving URLs and emails untouched.
+    """
+    if not text:
+        return ""
+
+    def _space_segment(seg: str) -> str:
+        s = _CJK_TO_ASCII_RE.sub(r"\1 \2", seg)
+        s = _ASCII_TO_CJK_RE.sub(r"\1 \2", s)
+        return _MULTISPACE_RE.sub(" ", s)
+
+    parts = _URL_TOKEN_RE.split(text)
+    rebuilt: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            # URL / email token: keep intact, add clean single space if abutting CJK
+            if rebuilt and rebuilt[-1] and "\u4e00" <= rebuilt[-1][-1] <= "\u9fff":
+                rebuilt.append(" ")
+            rebuilt.append(part)
+        else:
+            spaced = _space_segment(part)
+            if rebuilt and spaced and "\u4e00" <= spaced[0] <= "\u9fff" and idx > 0:
+                rebuilt.append(" ")
+            rebuilt.append(spaced)
+    return _MULTISPACE_RE.sub(" ", "".join(rebuilt)).strip()
+
+
+def parse_voice_command(text: str, *, enabled: bool = True) -> PostprocessResult:
+    """
+    High-precision trailing/standalone voice commands (only invoked at finalization/seal):
+      - '换行' / '……，换行' -> inserts newline
+      - '发送' / '直接发送' / '……，发送。' -> triggers Enter send
+      - '撤销上一句' / '撤回上一句' -> undoes last committed utterance
+    Ordinary sentences like '我要发送一封邮件' or '帮我换行看看' are NEVER mis-triggered.
+    """
+    if not text or not enabled:
+        return PostprocessResult(text=text, command=None)
+
+    stripped = text.strip()
+    if _STANDALONE_UNDO_RE.match(stripped):
+        return PostprocessResult(text="", command="undo_last")
+    if _STANDALONE_NEWLINE_RE.match(stripped):
+        return PostprocessResult(text="\n", command="newline")
+    if _STANDALONE_SEND_RE.match(stripped):
+        return PostprocessResult(text="", command="send")
+
+    m_nl = _TRAILING_NEWLINE_RE.search(stripped)
+    if m_nl:
+        body = stripped[: m_nl.start()].rstrip("，, ")
+        return PostprocessResult(text=(body + "\n") if body else "\n", command="newline")
+
+    m_send = _TRAILING_SEND_RE.search(stripped) or _TRAILING_SHORT_SEND_RE.search(stripped)
+    if m_send:
+        body = stripped[: m_send.start()].rstrip("，, ")
+        return PostprocessResult(text=body, command="send")
+
+    return PostprocessResult(text=stripped, command=None)
+
+
+def postprocess_transcript(
+    text: str,
+    *,
+    remove_fillers: bool = True,
+    cjk_spacing: bool = True,
+    replacements: dict[str, str] | None = None,
+    enable_voice_commands: bool = False,
+    is_final: bool = False,
+) -> PostprocessResult:
+    """Unified zero-latency WeChat-IME style text post-processing pipeline."""
+    if not text:
+        return PostprocessResult(text="", command=None)
+
+    out = text.strip()
+    if replacements:
+        out = apply_custom_replacements(out, replacements)
+    if remove_fillers:
+        out = remove_spoken_fillers(out)
+    if cjk_spacing:
+        out = format_cjk_english_spacing(out)
+    if is_final and enable_voice_commands:
+        return parse_voice_command(out, enabled=True)
+    return PostprocessResult(text=out, command=None)
+
+
+def polish_text_with_ai(
+    text: str,
+    *,
+    api_key: str,
+    base_url: str = DEFAULT_AI_POLISH_URL,
+    model: str = DEFAULT_AI_POLISH_MODEL,
+    system_prompt: str = DEFAULT_AI_POLISH_PROMPT,
+    timeout: float = 15.0,
+) -> str:
+    """
+    On-demand zero-local-load AI text polish via OpenAI-compatible Chat Completions API
+    (defaults to SiliconFlow free/fast Qwen2.5-7B-Instruct, or works with any OpenAI/Ollama endpoint).
+    Uses ZERO idle RAM/CPU on your Mac — only runs when explicitly requested.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    is_local_url = "127.0.0.1" in base_url or "localhost" in base_url
+    if not api_key and not is_local_url:
+        raise RuntimeError("未配置 AI 润色 API Key（可复用 siliconflow_api_key 或设置 ai_polish_api_key）")
+
+    headers = {"Content-Type": "application/json", "Connection": "close"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": min(1024, max(128, len(cleaned) * 3)),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": cleaned},
+        ],
+    }
+
+    with httpx.Client(
+        timeout=httpx.Timeout(timeout, connect=6.0),
+        trust_env=False,
+        http2=False,
+    ) as client:
+        resp = client.post(base_url, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("AI 润色返回为空")
+    content = str((choices[0].get("message") or {}).get("content") or "").strip()
+    return content or cleaned
