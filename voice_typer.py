@@ -76,9 +76,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "min_rms": 75.0,
     "live_mode": LIVE_MODE_DIFF_PATCH,  # "diff_patch" | "stable_prefix" | "subtitle_only" | "off"
     "stream_interval_ms": 280,
-    "pause_commit_seconds": 0.65,
+    "pause_commit_seconds": 1.20,
     "max_segment_seconds": 12.0,
     "max_live_backspaces": 12,
+    "max_final_backspaces": 24,
     "cancel_erases_live_text": True,
     "enhance_tone_punctuation": True,
     "enable_tech_glossary": True,
@@ -658,20 +659,23 @@ def apply_live_patch(
         if backspaces > 0:
             if not send_backspaces(backspaces):
                 return False
-            time.sleep(0.012)
+            time.sleep(0.022)
         if not insert_text:
             return True
         if typing_method == "unicode":
             return _send_unicode_win32(insert_text) > 0
         if not set_clipboard_text(insert_text, transient=True):
             return False
-        time.sleep(0.014)
-        return _send_vk_sequence([
+        time.sleep(0.016)
+        ok = _send_vk_sequence([
             (VK_CONTROL, 0),
             (VK_V, 0),
             (VK_V, KEYEVENTF_KEYUP),
             (VK_CONTROL, KEYEVENTF_KEYUP),
         ]) > 0
+        if ok:
+            time.sleep(0.035)
+        return ok
     return False
 
 
@@ -1618,25 +1622,27 @@ class VoiceTyperApp:
                 self._session_prev_clipboard = None
 
             if use_streaming:
-                # While physically holding Fn on macOS, use zero-backspace stable_prefix live typing
-                # so Fn+Backspace NEVER triggers macOS Forward-Delete while words still stream in live!
+                # While physically holding Fn on macOS, disable live backspaces & use stable_prefix
+                # so Fn+Backspace NEVER triggers macOS Forward-Delete; finalize() reconciles 100% cleanly after Fn UP!
                 effective_live_mode = live_mode
-                if (
+                backspace_conflict = bool(
                     IS_MACOS
                     and macos_plat is not None
                     and mode == "hold"
                     and hold_key in macos_plat.MAC_BACKSPACE_CONFLICT_MODIFIERS
-                    and live_mode == LIVE_MODE_DIFF_PATCH
-                ):
+                )
+                if backspace_conflict and live_mode == LIVE_MODE_DIFF_PATCH:
                     effective_live_mode = LIVE_MODE_STABLE_PREFIX
                 stream_state = StreamingSessionState(
                     live_mode=effective_live_mode,
                     sample_rate=sr,
                     min_rms=float(self.cfg.get("min_rms", 75.0)),
-                    pause_commit_seconds=float(self.cfg.get("pause_commit_seconds", 0.65)),
+                    pause_commit_seconds=float(self.cfg.get("pause_commit_seconds", 1.20)),
                     max_segment_seconds=float(self.cfg.get("max_segment_seconds", 12.0)),
                     max_live_backspaces=int(self.cfg.get("max_live_backspaces", 12)),
+                    max_final_backspaces=int(self.cfg.get("max_final_backspaces", 24)),
                     can_inject_live=can_inject_live,
+                    allow_live_backspaces=not backspace_conflict,
                 )
             else:
                 stream_state = None
@@ -1988,11 +1994,13 @@ class VoiceTyperApp:
                     self._last_injected_len = len(full_text)
                     self._last_injected_win = get_frontmost_window_id()
                 self.logger.info(
-                    "实时识别定稿完成 [local-stream/%s] (音频 %.1fs / 尾帧定稿 %.3fs / %d 字 / cmd=%s): %s",
+                    "实时识别定稿完成 [local-stream/%s] (音频 %.1fs / 尾帧定稿 %.3fs / %d 字 / patch=bs:%d+%d / cmd=%s): %s",
                     stream_state.live_mode,
                     elapsed,
                     dt,
                     len(full_text),
+                    outcome.patch.backspaces,
+                    len(outcome.patch.insert_text),
                     cmd,
                     full_text[:60],
                 )

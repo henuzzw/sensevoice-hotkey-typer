@@ -200,10 +200,12 @@ class StreamingSessionState:
     sample_rate: int = 16000
     min_rms: float = 75.0
     min_stream_seconds: float = 0.35
-    pause_commit_seconds: float = 0.65
+    pause_commit_seconds: float = 1.20
     max_segment_seconds: float = 12.0
     max_live_backspaces: int = 12
+    max_final_backspaces: int = 24
     can_inject_live: bool = True
+    allow_live_backspaces: bool = True
 
     segment_start_byte: int = 0
     last_decoded_byte: int = 0
@@ -215,7 +217,7 @@ class StreamingSessionState:
     has_speech_in_segment: bool = False
     silence_started_at: float | None = None
     window_switched: bool = False
-    agreement: LocalAgreementTracker = field(default_factory=lambda: LocalAgreementTracker(holdback_chars=1))
+    agreement: LocalAgreementTracker = field(default_factory=lambda: LocalAgreementTracker(holdback_chars=2))
 
     def committed_text(self) -> str:
         return "".join(self.committed_segments)
@@ -306,6 +308,24 @@ class StreamingSessionState:
 
         # Decide whether we are sealing this segment right now
         if pause_triggered or max_len_triggered:
+            # When live backspaces are forbidden (e.g. holding Fn on macOS), do NOT force-seal on a brief pause
+            # if the final hypothesis diverged from already-typed text — keep the segment open so finalize()
+            # reconciles everything cleanly AFTER Fn is released!
+            if (
+                pause_triggered
+                and not max_len_triggered
+                and self._is_live_injection_active()
+                and not self.allow_live_backspaces
+                and self.typed_in_segment
+                and not raw_text.startswith(self.typed_in_segment)
+            ):
+                return StreamStepOutcome(
+                    subtitle_committed=self.committed_text(),
+                    subtitle_live=raw_text,
+                    patch=LivePatch(0, "", self.typed_in_segment),
+                    decode_seconds=dt,
+                )
+
             split_byte = total_bytes
             if max_len_triggered and not pause_triggered:
                 rel_split = find_quiet_split_offset(seg_pcm, sample_rate=self.sample_rate)
@@ -398,7 +418,7 @@ class StreamingSessionState:
                 self.typed_in_segment,
                 target,
                 max_backspaces=self.max_live_backspaces,
-                allow_backspace=True,
+                allow_backspace=self.allow_live_backspaces,
             )
 
         if self.live_mode == LIVE_MODE_STABLE_PREFIX:
@@ -407,21 +427,25 @@ class StreamingSessionState:
                 if delta:
                     return LivePatch(0, delta, self.typed_in_segment + delta)
                 return LivePatch(0, "", self.typed_in_segment)
-            # Sealing segment in stable_prefix mode: append remaining suffix (never destructive)
+            # Sealing segment in stable_prefix mode: pure append always safe; NEVER send backspace if forbidden!
             if raw_text.startswith(self.typed_in_segment):
                 return LivePatch(0, raw_text[len(self.typed_in_segment) :], raw_text)
-            lcp = longest_common_prefix_len(self.typed_in_segment, raw_text)
-            if len(raw_text) > lcp and (len(self.typed_in_segment) - lcp) <= 2:
-                return LivePatch(len(self.typed_in_segment) - lcp, raw_text[lcp:], raw_text)
+            if self.allow_live_backspaces:
+                return compute_live_diff(
+                    self.typed_in_segment,
+                    raw_text,
+                    max_backspaces=self.max_live_backspaces,
+                    allow_backspace=True,
+                )
             return LivePatch(0, "", self.typed_in_segment)
 
         return LivePatch(0, "", self.typed_in_segment)
 
     def _compute_final_flush_patch(self, final_seg_text: str, *, pending_prefix: str = "") -> LivePatch:
         """
-        Compute the final patch when stopping recording (after modifier keys are released).
-        If live typing was active, diffs only against `typed_in_segment`;
-        if live typing was deferred (subtitle_only or held modifier), inserts the entire remaining text!
+        Compute the final reconciliation patch when stopping recording (AFTER all modifier keys are released).
+        Guarantees the input box converges to match `final_seg_text` (the exact HUD text) cleanly,
+        including fixing any 1-24 char mid-sentence homophone/tail revisions in stable_prefix or diff_patch mode!
         """
         if self.window_switched:
             # User clicked into another app mid-speech: only insert the unsealed tail cleanly, zero backspaces!
@@ -434,19 +458,11 @@ class StreamingSessionState:
         if not final_seg_text:
             return LivePatch(0, pending_prefix, self.typed_in_segment)
 
-        if self.live_mode == LIVE_MODE_STABLE_PREFIX and self.typed_in_segment:
-            if final_seg_text.startswith(self.typed_in_segment):
-                return LivePatch(0, final_seg_text[len(self.typed_in_segment) :], final_seg_text)
-            lcp = longest_common_prefix_len(self.typed_in_segment, final_seg_text)
-            bs = len(self.typed_in_segment) - lcp
-            if bs <= 3:
-                return LivePatch(bs, final_seg_text[lcp:], final_seg_text)
-            return LivePatch(0, "", self.typed_in_segment)
-
+        # Modifiers (including Fn) are 100% released at finalize time -> reconcile exact diff cleanly!
         return compute_live_diff(
             self.typed_in_segment,
             final_seg_text,
-            max_backspaces=self.max_live_backspaces,
+            max_backspaces=self.max_final_backspaces,
             allow_backspace=True,
         )
 

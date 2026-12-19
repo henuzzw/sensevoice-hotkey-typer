@@ -225,6 +225,24 @@ def parse_voice_command(text: str, *, enabled: bool = True) -> PostprocessResult
     return PostprocessResult(text=stripped, command=None)
 
 
+# SenseVoiceSmall silence/breath English hallucinations when language='auto' hits brief noise before/after Chinese
+_PHANTOM_PURE_NOISE_RE = re.compile(r"^(?:the|uh|um|hmm|hm|ah|eh)[.!?,。！？]*$", re.IGNORECASE)
+_PHANTOM_PREFIX_NOISE_RE = re.compile(r"^(?:the|uh|um|hmm)\.\s*(?=[\u4e00-\u9fff])", re.IGNORECASE)
+_PHANTOM_SUFFIX_NOISE_RE = re.compile(r"(?<=[\u4e00-\u9fff。！？])\s*(?:the|uh|um|hmm)\.$", re.IGNORECASE)
+
+
+def strip_silence_hallucinations(text: str) -> str:
+    """Drop SenseVoiceSmall's well-known breath/click English artifacts (e.g. 'The.' before Chinese)."""
+    if not text:
+        return ""
+    s = text.strip()
+    if _PHANTOM_PURE_NOISE_RE.match(s):
+        return ""
+    s = _PHANTOM_PREFIX_NOISE_RE.sub("", s)
+    s = _PHANTOM_SUFFIX_NOISE_RE.sub("", s)
+    return s.strip()
+
+
 def postprocess_transcript(
     text: str,
     *,
@@ -239,7 +257,9 @@ def postprocess_transcript(
     if not text:
         return PostprocessResult(text="", command=None)
 
-    out = text.strip()
+    out = strip_silence_hallucinations(text)
+    if not out:
+        return PostprocessResult(text="", command=None)
     if replacements:
         out = apply_custom_replacements(out, replacements)
     if tech_glossary:

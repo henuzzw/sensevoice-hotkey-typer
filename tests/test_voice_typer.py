@@ -392,3 +392,63 @@ def test_load_config_auto_hold_delay_cross_platform(tmp_path: Path) -> None:
     cfg = vt.load_config(cfg_path)
     assert cfg["hold_key"] == vt.DEFAULT_HOLD_KEY
     assert cfg["hold_delay_seconds"] == vt.DEFAULT_HOLD_DELAY
+
+
+def test_stable_prefix_fn_hold_never_backspaces_during_hold_and_reconciles_exact_hud_on_finalize() -> None:
+    """
+    Regression test for HUD vs input-box mismatch on last 2-6 characters while holding Fn:
+    1. While Fn is held (`allow_live_backspaces=False`), NEVER emit Backspaces (even on pause!).
+    2. When Fn is released (`finalize()`), reconcile up to 24 chars so input box matches HUD 100%.
+    """
+    state = sa.StreamingSessionState(
+        live_mode=sa.LIVE_MODE_STABLE_PREFIX,
+        min_rms=75.0,
+        pause_commit_seconds=1.0,
+        can_inject_live=True,
+        allow_live_backspaces=False,
+    )
+    scripted = iter([
+        "好像在工具界面显示的文字与实体输入。",
+        "好像在工具界面显示的文字与实体输入的文字。",
+        "好像在工具界面显示的文字与实际输入的文字。",  # Pause occurs while diverged -> MUST NOT emit Fn+Backspace!
+        "好像在工具界面显示的文字与实际输入的文字有一点区别。",  # Finalize after Fn UP -> exact reconciliation!
+    ])
+    typed_box = ""
+
+    def apply_to_box(patch: sa.LivePatch) -> None:
+        nonlocal typed_box
+        if patch.backspaces:
+            typed_box = typed_box[:-patch.backspaces]
+        typed_box += patch.insert_text
+
+    pcm = _make_pcm(0.6, amplitude=1500)
+    state.observe_audio_energy(1500.0, 0.6)
+    o1 = state.process_partial(pcm, 0.6, lambda b, sr: next(scripted))
+    assert o1 is not None and o1.patch.backspaces == 0
+    apply_to_box(o1.patch)
+
+    pcm += _make_pcm(0.5, amplitude=1500)
+    state.observe_audio_energy(1500.0, 1.1)
+    o2 = state.process_partial(pcm, 1.1, lambda b, sr: next(scripted))
+    assert o2 is not None and o2.patch.backspaces == 0
+    apply_to_box(o2.patch)
+    assert "实体" in typed_box  # Mid-speech premature homophone got typed
+
+    # Pause while Fn is STILL held and hypothesis revised "实体" -> "实际": MUST emit 0 backspaces!
+    pcm += _make_pcm(1.2, amplitude=0)
+    state.observe_audio_energy(0.0, 1.2)
+    state.observe_audio_energy(0.0, 2.4)
+    o3 = state.process_partial(pcm, 2.4, lambda b, sr: next(scripted))
+    assert o3 is not None and o3.patch.backspaces == 0 and o3.sealed_segment_text is None
+    apply_to_box(o3.patch)
+
+    # Release Fn -> finalize() reconciles full diff cleanly!
+    fin = state.finalize(pcm, lambda b, sr: next(scripted))
+    apply_to_box(fin.patch)
+    assert typed_box == fin.subtitle_committed == "好像在工具界面显示的文字与实际输入的文字有一点区别。"
+
+
+def test_strip_silence_hallucinations_removes_phantom_the() -> None:
+    assert tp.postprocess_transcript("The.").text == ""
+    assert tp.postprocess_transcript("The.好像在工具界面显示的文字有一点区别。").text == "好像在工具界面显示的文字有一点区别。"
+    assert tp.postprocess_transcript("The quick brown fox.").text == "The quick brown fox."

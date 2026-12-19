@@ -434,7 +434,7 @@ def send_backspaces(count: int) -> bool:
     for _ in range(count):
         if not _post_key_event(MAC_VK_MAP["delete"], flags=0):
             ok = False
-        time.sleep(0.005)
+        time.sleep(0.008)
     return ok
 
 
@@ -500,15 +500,19 @@ def apply_live_patch_macos(
     if backspaces > 0:
         if not send_backspaces(backspaces):
             return False
-        time.sleep(0.014)
+        time.sleep(0.028)
     if not insert_text:
         return True
     if typing_method == "unicode":
         return inject_unicode_text(insert_text)
     if not set_clipboard_text(insert_text, transient=True):
         return False
-    time.sleep(0.012)
-    return send_cmd_v()
+    time.sleep(0.018)
+    ok = send_cmd_v()
+    if ok:
+        # Let Electron/Qt/WeChat consume Cmd+V from NSPasteboard before any subsequent patch overwrites it!
+        time.sleep(0.045)
+    return ok
 
 
 def paste_text_macos(
