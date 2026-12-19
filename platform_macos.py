@@ -615,20 +615,64 @@ def _make_menubar_nsimage(color_hex: str) -> Any:
     from Foundation import NSData, NSMakeSize
     from PIL import Image, ImageDraw
 
-    # 36x36 px (@2x Retina -> 18x18 pt) crisp minimalist mic icon
-    img = Image.new("RGBA", (36, 36), (0, 0, 0, 0))
+    # 44x36 px (@2x Retina -> 22x18 pt) supersampled sleek keyboard + bottom-right mini-microphone icon
+    out_w, out_h = 44, 36
+    scale = 4
+    W, H = out_w * scale, out_h * scale
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((2, 2, 34, 34), fill=(15, 23, 42, 235), outline=color_hex, width=2)
-    draw.rounded_rectangle((13, 8, 23, 21), radius=5, fill=color_hex)
-    draw.arc((9, 13, 27, 26), start=0, end=180, fill=color_hex, width=2)
-    draw.line((18, 26, 18, 30), fill=color_hex, width=2)
-    draw.line((13, 30, 23, 30), fill=color_hex, width=2)
 
+    is_idle = color_hex.lower() == "#22c55e"
+    kb_border = (203, 213, 225, 255) if is_idle else color_hex
+    kb_fill = (15, 23, 42, 240)
+    key_fill = (241, 245, 249, 250) if is_idle else color_hex
+
+    # Main horizontal keyboard body
+    kx0, ky0 = int(W * 0.04), int(H * 0.14)
+    kx1, ky1 = int(W * 0.86), int(H * 0.78)
+    rad = max(6, int(H * 0.13))
+    stroke = max(4, int(H * 0.06))
+    draw.rounded_rectangle((kx0, ky0, kx1, ky1), radius=rad, fill=kb_fill, outline=kb_border, width=stroke)
+
+    kw, kh = kx1 - kx0, ky1 - ky0
+    # Row 1: 4 keycaps
+    r1_y0, r1_y1 = ky0 + int(kh * 0.21), ky0 + int(kh * 0.36)
+    for i in range(4):
+        x0 = kx0 + int(kw * (0.11 + i * 0.21))
+        draw.rounded_rectangle((x0, r1_y0, x0 + int(kw * 0.15), r1_y1), radius=3, fill=key_fill)
+    # Row 2: 3 keycaps (bottom-right leaves space for mini mic)
+    r2_y0, r2_y1 = ky0 + int(kh * 0.45), ky0 + int(kh * 0.60)
+    for i in range(3):
+        x0 = kx0 + int(kw * (0.11 + i * 0.21))
+        draw.rounded_rectangle((x0, r2_y0, x0 + int(kw * 0.15), r2_y1), radius=3, fill=key_fill)
+    # Row 3: spacebar
+    r3_y0, r3_y1 = ky0 + int(kh * 0.69), ky0 + int(kh * 0.82)
+    draw.rounded_rectangle((kx0 + int(kw * 0.16), r3_y0, kx0 + int(kw * 0.56), r3_y1), radius=3, fill=key_fill)
+
+    # Bottom-right mini microphone badge
+    cx, cy = int(W * 0.79), int(H * 0.70)
+    halo_r = int(H * 0.255)
+    draw.ellipse(
+        (cx - halo_r, cy - halo_r, cx + halo_r, cy + halo_r),
+        fill=(15, 23, 42, 255),
+        outline=color_hex,
+        width=max(3, int(H * 0.035)),
+    )
+    mw = max(4, int(H * 0.068))
+    draw.rounded_rectangle((cx - mw, cy - int(H * 0.155), cx + mw, cy + int(H * 0.02)), radius=mw, fill=color_hex)
+    aw = int(H * 0.125)
+    arc_w = max(3, int(H * 0.042))
+    draw.arc((cx - aw, cy - int(H * 0.075), cx + aw, cy + int(H * 0.095)), start=0, end=180, fill=color_hex, width=arc_w)
+    stem_top, stem_bot = cy + int(H * 0.09), cy + int(H * 0.165)
+    draw.line((cx, stem_top, cx, stem_bot), fill=color_hex, width=arc_w)
+    draw.line((cx - int(H * 0.075), stem_bot, cx + int(H * 0.075), stem_bot), fill=color_hex, width=arc_w)
+
+    img = img.resize((out_w, out_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     data = NSData.dataWithBytes_length_(buf.getvalue(), len(buf.getvalue()))
     ns_img = NSImage.alloc().initWithData_(data)
-    ns_img.setSize_(NSMakeSize(18, 18))
+    ns_img.setSize_(NSMakeSize(22, 18))
     return ns_img
 
 

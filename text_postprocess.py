@@ -79,18 +79,26 @@ _TECH_CASING_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def apply_builtin_tech_glossary(text: str) -> str:
+def apply_builtin_tech_glossary(text: str, *, is_final: bool = True) -> str:
     """
     Correct common Chinese-English bilingual tech homophones (e.g. '麦克' -> 'Mac' while preserving '麦克风')
     and normalize standard tech English casing ('win 系统' -> 'Win 系统', 'github' -> 'GitHub').
-    Preserves URLs and email addresses untouched.
+    During non-final streaming partials (`is_final=False`), holds back replacing a trailing '麦克'
+    so '麦克风' never prematurely flips to 'Mac' before the character '风' arrives!
     """
     if not text:
         return ""
 
-    def _fix_segment(seg: str) -> str:
+    def _fix_segment(seg: str, *, segment_is_tail: bool) -> str:
         s = seg
-        for pat, rep in _TECH_HOMOPHONE_RULES:
+        for idx, (pat, rep) in enumerate(_TECH_HOMOPHONE_RULES):
+            if idx == 0 and not is_final and segment_is_tail:
+                # Hold back '麦克' -> 'Mac' if '麦克' is right at the trailing edge of an incomplete partial
+                stripped_tail = s.rstrip("。！？.!?,，、；;：: ")
+                if stripped_tail.endswith("麦克"):
+                    prefix_cut = len(stripped_tail) - 2
+                    s = pat.sub(rep, s[:prefix_cut]) + s[prefix_cut:]
+                    continue
             s = pat.sub(rep, s)
         for pat, rep in _TECH_CASING_RULES:
             s = pat.sub(rep, s)
@@ -98,8 +106,9 @@ def apply_builtin_tech_glossary(text: str) -> str:
 
     parts = _URL_TOKEN_RE.split(text)
     out: list[str] = []
+    last_idx = len(parts) - 1
     for idx, part in enumerate(parts):
-        out.append(part if idx % 2 == 1 else _fix_segment(part))
+        out.append(part if idx % 2 == 1 else _fix_segment(part, segment_is_tail=(idx == last_idx)))
     return "".join(out)
 
 
@@ -234,7 +243,7 @@ def postprocess_transcript(
     if replacements:
         out = apply_custom_replacements(out, replacements)
     if tech_glossary:
-        out = apply_builtin_tech_glossary(out)
+        out = apply_builtin_tech_glossary(out, is_final=is_final)
     if remove_fillers:
         out = remove_spoken_fillers(out)
     if cjk_spacing:

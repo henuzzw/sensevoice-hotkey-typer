@@ -377,6 +377,14 @@ def test_builtin_tech_glossary_fixes_mac_and_win_while_protecting_microphone() -
     res3 = tp.postprocess_transcript("把代码推到吉特哈布，调一下api接口。", tech_glossary=True, cjk_spacing=True)
     assert res3.text == "把代码推到 GitHub，调一下 API 接口。"
 
+    # Mid-sentence streaming partial ending with "麦克" MUST NOT prematurely turn into "Mac" (might become "麦克风"!)
+    res4 = tp.postprocess_transcript("右下角一个小小的麦克。", tech_glossary=True, cjk_spacing=True, is_final=False)
+    assert res4.text == "右下角一个小小的麦克。"
+    res5 = tp.postprocess_transcript("右下角一个小小的麦克风。", tech_glossary=True, cjk_spacing=True, is_final=True)
+    assert res5.text == "右下角一个小小的麦克风。"
+    res6 = tp.postprocess_transcript("我要买一台新的麦克。", tech_glossary=True, cjk_spacing=True, is_final=True)
+    assert res6.text == "我要买一台新的 Mac。"
+
 
 def test_load_config_auto_hold_delay_cross_platform(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.json"

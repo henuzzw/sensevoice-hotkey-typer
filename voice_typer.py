@@ -1168,14 +1168,45 @@ def _normalize_pynput_key(key: Any) -> str | None:
 def _make_tray_icon_image(color_hex: str) -> Any:
     from PIL import Image, ImageDraw
 
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    # 64x64 supersampled sleek keyboard + bottom-right mini-microphone icon (Windows tray)
+    W = H = 256
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((4, 4, 60, 60), fill=(15, 23, 42, 255), outline=color_hex, width=4)
-    draw.rounded_rectangle((24, 15, 40, 38), radius=8, fill=color_hex)
-    draw.arc((18, 24, 46, 46), start=0, end=180, fill=color_hex, width=4)
-    draw.line((32, 46, 32, 53), fill=color_hex, width=4)
-    draw.line((24, 53, 40, 53), fill=color_hex, width=4)
-    return img
+
+    is_idle = color_hex.lower() == "#22c55e"
+    kb_border = (203, 213, 225, 255) if is_idle else color_hex
+    kb_fill = (15, 23, 42, 240)
+    key_fill = (241, 245, 249, 250) if is_idle else color_hex
+
+    kx0, ky0 = int(W * 0.04), int(H * 0.16)
+    kx1, ky1 = int(W * 0.88), int(H * 0.72)
+    draw.rounded_rectangle((kx0, ky0, kx1, ky1), radius=24, fill=kb_fill, outline=kb_border, width=12)
+
+    kw, kh = kx1 - kx0, ky1 - ky0
+    r1_y0, r1_y1 = ky0 + int(kh * 0.21), ky0 + int(kh * 0.36)
+    for i in range(4):
+        x0 = kx0 + int(kw * (0.11 + i * 0.21))
+        draw.rounded_rectangle((x0, r1_y0, x0 + int(kw * 0.15), r1_y1), radius=5, fill=key_fill)
+    r2_y0, r2_y1 = ky0 + int(kh * 0.45), ky0 + int(kh * 0.60)
+    for i in range(3):
+        x0 = kx0 + int(kw * (0.11 + i * 0.21))
+        draw.rounded_rectangle((x0, r2_y0, x0 + int(kw * 0.15), r2_y1), radius=5, fill=key_fill)
+    r3_y0, r3_y1 = ky0 + int(kh * 0.69), ky0 + int(kh * 0.82)
+    draw.rounded_rectangle((kx0 + int(kw * 0.16), r3_y0, kx0 + int(kw * 0.56), r3_y1), radius=5, fill=key_fill)
+
+    # Bottom-right mini microphone badge
+    cx, cy = int(W * 0.75), int(H * 0.72)
+    halo_r = int(H * 0.23)
+    draw.ellipse((cx - halo_r, cy - halo_r, cx + halo_r, cy + halo_r), fill=(15, 23, 42, 255), outline=color_hex, width=8)
+    mw = int(H * 0.062)
+    draw.rounded_rectangle((cx - mw, cy - int(H * 0.14), cx + mw, cy + int(H * 0.02)), radius=mw, fill=color_hex)
+    aw = int(H * 0.115)
+    draw.arc((cx - aw, cy - int(H * 0.065), cx + aw, cy + int(H * 0.088)), start=0, end=180, fill=color_hex, width=9)
+    stem_top, stem_bot = cy + int(H * 0.085), cy + int(H * 0.152)
+    draw.line((cx, stem_top, cx, stem_bot), fill=color_hex, width=9)
+    draw.line((cx - int(H * 0.068), stem_bot, cx + int(H * 0.068), stem_bot), fill=color_hex, width=9)
+
+    return img.resize((64, 64), Image.Resampling.LANCZOS)
 
 
 def _is_modifier_hold_conflict(hold_key: str, mode: str) -> bool:
