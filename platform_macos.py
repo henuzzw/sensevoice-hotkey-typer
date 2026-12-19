@@ -783,6 +783,9 @@ class MacNativeHUDAndTray:
                 self._menu = None
                 self._history_submenu = None
                 self._timer = None
+                self._event_tap = None
+                self._tap_source = None
+                self._tap_cb_ref = None
                 self._menu_items: dict[str, Any] = {}
                 return self
 
@@ -911,10 +914,112 @@ class MacNativeHUDAndTray:
                     self._wave = wave
                     self._layout_panel(expanded=False)
 
-                # 3. 50Hz main-thread timer draining UI command queue for instant HUD response
+                # 3. Native CGEventTap on main CFRunLoop for 0ms Apple Silicon Fn/Globe & global hotkeys
+                self._setup_event_tap()
+
+                # 4. 50Hz main-thread timer draining UI command queue for instant HUD response
                 self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                     0.02, self, "pollTimer:", None, True
                 )
+
+            @objc.python_method
+            def _setup_event_tap(self) -> None:
+                on_key_event = self._owner._callbacks.get("on_key_event")
+                on_tap_status = self._owner._callbacks.get("on_tap_status")
+                if not on_key_event:
+                    return
+                try:
+                    import Quartz
+
+                    fn_mask = int(Quartz.kCGEventFlagMaskSecondaryFn)
+                    mod_kc_map: dict[int, tuple[str, int]] = {
+                        59: ("ctrl_l", int(Quartz.kCGEventFlagMaskControl)),
+                        62: ("ctrl_r", int(Quartz.kCGEventFlagMaskControl)),
+                        58: ("alt_l", int(Quartz.kCGEventFlagMaskAlternate)),
+                        61: ("alt_r", int(Quartz.kCGEventFlagMaskAlternate)),
+                        55: ("cmd_l", int(Quartz.kCGEventFlagMaskCommand)),
+                        54: ("cmd_r", int(Quartz.kCGEventFlagMaskCommand)),
+                    }
+                    key_kc_map: dict[int, str] = {
+                        49: "space",
+                        50: "tilde",
+                        53: "esc",
+                    }
+                    mod_state: dict[str, bool] = {
+                        "fn": False,
+                        "ctrl_l": False,
+                        "ctrl_r": False,
+                        "alt_l": False,
+                        "alt_r": False,
+                        "cmd_l": False,
+                        "cmd_r": False,
+                        "caps_lock": False,
+                    }
+
+                    def _tap_cb(proxy: Any, ev_type: int, event: Any, refcon: Any) -> Any:
+                        try:
+                            if ev_type in (
+                                Quartz.kCGEventTapDisabledByTimeout,
+                                Quartz.kCGEventTapDisabledByUserInput,
+                            ):
+                                if self._event_tap is not None:
+                                    Quartz.CGEventTapEnable(self._event_tap, True)
+                                return event
+
+                            if ev_type == Quartz.kCGEventFlagsChanged:
+                                flags = int(Quartz.CGEventGetFlags(event))
+                                kc = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode))
+                                fn_now = bool(flags & fn_mask)
+                                if fn_now != mod_state["fn"]:
+                                    mod_state["fn"] = fn_now
+                                    on_key_event("fn", fn_now, kc)
+                                if kc in mod_kc_map:
+                                    name, bit = mod_kc_map[kc]
+                                    down = bool(flags & bit)
+                                    if down != mod_state[name]:
+                                        mod_state[name] = down
+                                        on_key_event(name, down, kc)
+                            elif ev_type == Quartz.kCGEventKeyDown:
+                                kc = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode))
+                                kname = key_kc_map.get(kc, f"mac_kc:{kc}")
+                                on_key_event(kname, True, kc)
+                            elif ev_type == Quartz.kCGEventKeyUp:
+                                kc = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode))
+                                kname = key_kc_map.get(kc, f"mac_kc:{kc}")
+                                on_key_event(kname, False, kc)
+                        except Exception:
+                            pass
+                        return event
+
+                    mask = (
+                        Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged)
+                        | Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+                        | Quartz.CGEventMaskBit(Quartz.kCGEventKeyUp)
+                    )
+                    tap = Quartz.CGEventTapCreate(
+                        Quartz.kCGSessionEventTap,
+                        Quartz.kCGHeadInsertEventTap,
+                        Quartz.kCGEventTapOptionListenOnly,
+                        mask,
+                        _tap_cb,
+                        None,
+                    )
+                    if tap is None:
+                        if on_tap_status:
+                            on_tap_status(False, "CGEventTapCreate returned None")
+                        return
+
+                    src = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+                    Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetCurrent(), src, Quartz.kCFRunLoopCommonModes)
+                    Quartz.CGEventTapEnable(tap, True)
+                    self._event_tap = tap
+                    self._tap_source = src
+                    self._tap_cb_ref = _tap_cb
+                    if on_tap_status:
+                        on_tap_status(True, "ok")
+                except Exception as exc:
+                    if on_tap_status:
+                        on_tap_status(False, str(exc))
 
             @objc.python_method
             def _layout_panel(self, expanded: bool) -> None:

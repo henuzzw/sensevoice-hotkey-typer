@@ -1212,6 +1212,8 @@ class VoiceTyperApp:
         self._last_injected_win: int | None = None
         self._history_path: Path = LOG_DIR / "history.json"
         self._history: list[str] = self._load_history()
+        self._mac_key_q: queue.Queue[tuple[str, bool, int, float]] = queue.Queue()
+        self._mac_tap_active: bool = False
 
         self.sm = HotkeyStateMachine(
             hold_key_name=str(cfg.get("hold_key", DEFAULT_HOLD_KEY)),
@@ -1242,12 +1244,25 @@ class VoiceTyperApp:
                     "toggle_beeps": self.toggle_beeps,
                     "open_logs": self.open_logs_dir,
                     "restart": self.restart_self,
+                    "on_key_event": self._on_macos_tap_key_event,
+                    "on_tap_status": self._on_macos_tap_status,
                     "quit": self.shutdown,
                     "get_state": self.get_ui_state,
                 },
             )
         else:
             self.hud = NonActivatingHUD(enabled=bool(cfg.get("show_hud", True)))
+
+    def _on_macos_tap_status(self, active: bool, detail: str) -> None:
+        self._mac_tap_active = bool(active)
+        if active:
+            self.logger.info("macOS 原生 CGEventTap 监听已激活（0ms 支持 Apple Silicon Fn/Globe 物理键）")
+        else:
+            self.logger.warning("macOS CGEventTap 创建失败 (%s)，回退轮询模式（请检查辅助功能/输入监控权限）", detail)
+
+    def _on_macos_tap_key_event(self, kname: str, is_down: bool, keycode: int) -> None:
+        """Ultra-fast non-blocking enqueue called from CGEventTap callback."""
+        self._mac_key_q.put((kname, is_down, keycode, time.monotonic()))
 
     def _load_history(self) -> list[str]:
         max_items = max(1, int(self.cfg.get("history_max_items", 15)))
@@ -2133,39 +2148,61 @@ class VoiceTyperApp:
                                 self._caps_lock_before_hold = None
 
             elif IS_MACOS and macos_plat is not None:
-                for kname, vk in mac_tracked_vks:
-                    down = macos_plat.is_key_down(vk)
-                    was_down = prev_down.get(kname, False)
-                    if down != was_down:
-                        prev_down[kname] = down
-                        if kname == self.sm.hold_key_name:
-                            self.logger.info("macOS 按键事件: %s %s (pressed=%s)", kname, "DOWN" if down else "UP", sorted(self.sm.pressed))
-                        if down:
-                            action = self.sm.on_key_down(kname, now)
-                            if action == "cancel":
-                                self.cancel_recording()
-                            elif action == "toggle":
-                                self.toggle_recording()
-                        else:
-                            action = self.sm.on_key_up(kname, now)
-                            if action == "stop_hold":
-                                self.stop_and_transcribe()
-                            elif action == "toggle":
-                                self.toggle_recording()
+                if self._mac_tap_active:
+                    # Event-driven 0ms path from CGEventTap (handles Apple Silicon Fn/Globe reliably!)
+                    try:
+                        while True:
+                            kname, down, kc, ts = self._mac_key_q.get_nowait()
+                            if kname == self.sm.hold_key_name:
+                                self.logger.info("macOS CGEventTap 按键: %s %s (kc=%d, pressed=%s)", kname, "DOWN" if down else "UP", kc, sorted(self.sm.pressed))
+                            if down:
+                                action = self.sm.on_key_down(kname, ts)
+                                if action == "cancel":
+                                    self.cancel_recording()
+                                elif action == "toggle":
+                                    self.toggle_recording()
+                            else:
+                                action = self.sm.on_key_up(kname, ts)
+                                if action == "stop_hold":
+                                    self.stop_and_transcribe()
+                                elif action == "toggle":
+                                    self.toggle_recording()
+                    except queue.Empty:
+                        pass
+                else:
+                    # Fallback polling if CGEventTap wasn't created yet
+                    for kname, vk in mac_tracked_vks:
+                        down = macos_plat.is_key_down(vk)
+                        was_down = prev_down.get(kname, False)
+                        if down != was_down:
+                            prev_down[kname] = down
+                            if kname == self.sm.hold_key_name:
+                                self.logger.info("macOS 轮询按键: %s %s (pressed=%s)", kname, "DOWN" if down else "UP", sorted(self.sm.pressed))
+                            if down:
+                                action = self.sm.on_key_down(kname, now)
+                                if action == "cancel":
+                                    self.cancel_recording()
+                                elif action == "toggle":
+                                    self.toggle_recording()
+                            else:
+                                action = self.sm.on_key_up(kname, now)
+                                if action == "stop_hold":
+                                    self.stop_and_transcribe()
+                                elif action == "toggle":
+                                    self.toggle_recording()
 
-                # Chord cancellation on macOS: if user presses e.g. Right Option + C while armed, cancel hold!
-                if self.sm.hold_armed or self.sm._hold_down_at is not None:
-                    hold_kc = macos_plat.MAC_VK_MAP.get(self.sm.hold_key_name)
-                    if hold_kc is not None and macos_plat.any_other_key_down({hold_kc}):
-                        self.sm.hold_armed = False
-                        self.sm._hold_dirty = True
+                    if self.sm.hold_armed or self.sm._hold_down_at is not None:
+                        hold_kc = macos_plat.MAC_VK_MAP.get(self.sm.hold_key_name)
+                        if hold_kc is not None and macos_plat.any_other_key_down({hold_kc}):
+                            self.sm.hold_armed = False
+                            self.sm._hold_dirty = True
 
             if self.sm.check_hold_ready(now):
                 self.start_recording("hold")
             if self._is_recording and (now - self._rec_started_at) >= max_dur:
                 self.logger.warning("达到单次最长录音 %.0fs，自动结束并识别", max_dur)
                 self.stop_and_transcribe()
-            time.sleep(0.030)
+            time.sleep(0.015 if IS_MACOS else 0.030)
 
     def _start_keyboard_listener(self) -> None:
         if IS_WINDOWS:
