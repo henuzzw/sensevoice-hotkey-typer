@@ -56,6 +56,14 @@ _TECH_HOMOPHONE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"吉特拉布|基特拉布|给特拉布"), "GitLab"),
     (re.compile(r"森斯语音"), "SenseVoice"),
     (re.compile(r"安提格拉维蒂"), "Antigravity"),
+    (re.compile(r"(?:QA|QOA|KOA|QV)\s*(?:分值|分制|分之)"), "QA 分支"),
+    (re.compile(r"(?:QOA|KOA|QV)\s*分支"), "QA 分支"),
+    (re.compile(r"本分之"), "本分支"),
+    (re.compile(r"(?<![A-Za-z])(?:readdis|readies)(?![A-Za-z])", re.IGNORECASE), "Redis"),
+    (re.compile(r"(?<![A-Za-z])buUg(?![A-Za-z])"), "bug"),
+    (re.compile(r"AIAent|AIA\s*镜态"), "AI Agent"),
+    (re.compile(r"(?:不属|不署)(?:预发|浴发)"), "部署预发"),
+    (re.compile(r"部署理发机器"), "部署预发机器"),
 )
 
 _TECH_CASING_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -226,13 +234,16 @@ def parse_voice_command(text: str, *, enabled: bool = True) -> PostprocessResult
 
 
 # SenseVoiceSmall silence/breath English hallucinations when language='auto' hits brief noise before/after Chinese
-_PHANTOM_PURE_NOISE_RE = re.compile(r"^(?:the|uh|um|hmm|hm|ah|eh)[.!?,。！？]*$", re.IGNORECASE)
-_PHANTOM_PREFIX_NOISE_RE = re.compile(r"^(?:the|uh|um|hmm)\.\s*(?=[\u4e00-\u9fff])", re.IGNORECASE)
-_PHANTOM_SUFFIX_NOISE_RE = re.compile(r"(?<=[\u4e00-\u9fff。！？])\s*(?:the|uh|um|hmm)\.$", re.IGNORECASE)
+_PHANTOM_PURE_NOISE_RE = re.compile(r"^(?:the|yeah|yep|oh|uh|um|hmm|hm|ah|eh)[.!?,。！？]*$", re.IGNORECASE)
+_PHANTOM_PREFIX_NOISE_RE = re.compile(r"^(?:the|yeah|oh|uh|um|hmm)\.\s*(?=[\u4e00-\u9fff])", re.IGNORECASE)
+_PHANTOM_SUFFIX_NOISE_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff。！？?!])\s*(?:the|yeah|yep|okay|oh|uh|um|hmm)[.!?。！？]*$",
+    re.IGNORECASE,
+)
 
 
 def strip_silence_hallucinations(text: str) -> str:
-    """Drop SenseVoiceSmall's well-known breath/click English artifacts (e.g. 'The.' before Chinese)."""
+    """Drop SenseVoiceSmall's breath/click English artifacts ('The.', 'Yeah.', '？Yeah.') & bare punctuation."""
     if not text:
         return ""
     s = text.strip()
@@ -240,7 +251,11 @@ def strip_silence_hallucinations(text: str) -> str:
         return ""
     s = _PHANTOM_PREFIX_NOISE_RE.sub("", s)
     s = _PHANTOM_SUFFIX_NOISE_RE.sub("", s)
-    return s.strip()
+    s = s.strip()
+    # Reject lone punctuation marks with zero actual letters/digits/Chinese characters (e.g. "." or "。")
+    if not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in s):
+        return ""
+    return s
 
 
 def postprocess_transcript(

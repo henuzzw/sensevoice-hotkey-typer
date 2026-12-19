@@ -335,8 +335,16 @@ def any_other_key_down(exclude_keycodes: set[int]) -> bool:
         return False
 
 
+# Magic tag stamped onto our own synthetic CGEvents so our CGEventTap ignores self-generated Cmd+V / Backspace!
+SYNTHETIC_EVENT_TAG = 0x53565459
+
+
 def any_modifier_physically_down() -> bool:
-    """Return True if Command / Option / Control / Shift / Fn is physically held down."""
+    """
+    Return True if Command / Option / Control / Shift is physically held down.
+    Intentionally excludes SecondaryFn (0x800000), which macOS CombinedSessionState leaves latched
+    after releasing physical Fn on Apple Silicon (previously causing a 550ms timeout stall on every Fn release!).
+    """
     if sys.platform != "darwin":
         return False
     try:
@@ -348,7 +356,6 @@ def any_modifier_physically_down() -> bool:
             | Quartz.kCGEventFlagMaskAlternate
             | Quartz.kCGEventFlagMaskControl
             | Quartz.kCGEventFlagMaskShift
-            | Quartz.kCGEventFlagMaskSecondaryFn
         )
         return bool(flags & mask)
     except Exception:
@@ -419,6 +426,8 @@ def _post_key_event(keycode: int, flags: int = 0) -> bool:
             return False
         Quartz.CGEventSetFlags(ev_down, int(flags))
         Quartz.CGEventSetFlags(ev_up, int(flags))
+        Quartz.CGEventSetIntegerValueField(ev_down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+        Quartz.CGEventSetIntegerValueField(ev_up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
         time.sleep(0.004)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
@@ -474,6 +483,8 @@ def inject_unicode_text(text: str) -> bool:
             ev_up = Quartz.CGEventCreateKeyboardEvent(src, 0, False)
             Quartz.CGEventSetFlags(ev_down, 0)
             Quartz.CGEventSetFlags(ev_up, 0)
+            Quartz.CGEventSetIntegerValueField(ev_down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+            Quartz.CGEventSetIntegerValueField(ev_up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
             Quartz.CGEventKeyboardSetUnicodeString(ev_down, utf16_len, chunk)
             Quartz.CGEventKeyboardSetUnicodeString(ev_up, utf16_len, chunk)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
@@ -965,9 +976,9 @@ class MacNativeHUDAndTray:
                     self._wave = wave
                     self._layout_panel(expanded=False)
 
-                # 3. Native CGEventTap + IOKit IOHIDManager on main CFRunLoop for 0ms Apple Silicon Fn/Globe & hotkeys
-                self._setup_event_tap()
+                # 3. Native IOKit IOHIDManager (primary Fn hardware source) + CGEventTap on main CFRunLoop
                 self._setup_hid_fn_monitor()
+                self._setup_event_tap()
 
                 # 4. 50Hz main-thread timer draining UI command queue for instant HUD response
                 self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -1113,13 +1124,19 @@ class MacNativeHUDAndTray:
                                     Quartz.CGEventTapEnable(self._event_tap, True)
                                 return event
 
+                            # Ignore our own synthetic Cmd+V / Backspace / Return events!
+                            if int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData)) == SYNTHETIC_EVENT_TAG:
+                                return event
+
                             if ev_type == Quartz.kCGEventFlagsChanged:
                                 flags = int(Quartz.CGEventGetFlags(event))
                                 kc = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode))
-                                fn_now = bool(flags & fn_mask)
-                                if fn_now != mod_state["fn"]:
-                                    mod_state["fn"] = fn_now
-                                    self._emit_fn_state(fn_now, kc)
+                                # Only emit Fn from CGEventTap when IOHIDManager isn't active (prevents 5ms double-bounce)
+                                if self._hid_mgr is None:
+                                    fn_now = bool(flags & fn_mask)
+                                    if fn_now != mod_state["fn"]:
+                                        mod_state["fn"] = fn_now
+                                        self._emit_fn_state(fn_now, kc)
                                 if kc in mod_kc_map:
                                     name, bit = mod_kc_map[kc]
                                     down = bool(flags & bit)

@@ -792,6 +792,7 @@ class HotkeyStateMachine:
         self.double_tap_toggle = double_tap_toggle
         self.double_tap_window = double_tap_window
         self.pressed: set[str] = set()
+        self._pressed_at: dict[str, float] = {}
         self.hold_armed: bool = False
         self.hold_armed_at: float = 0.0
         self.recording_mode: str | None = None  # "hold" | "toggle" | None
@@ -800,10 +801,23 @@ class HotkeyStateMachine:
         self._hold_dirty: bool = False
         self._last_quick_tap_at: float = -10.0
 
+    def _purge_stale_keys(self, now: float, max_age: float = 3.0) -> None:
+        """Evict stuck non-hold keys whose OS keyUp event was missed so hold_key never gets permanently blocked."""
+        stale = [
+            k for k in self.pressed
+            if k != self.hold_key_name and (now - self._pressed_at.get(k, now)) > max_age
+        ]
+        for k in stale:
+            self.pressed.discard(k)
+            self._pressed_at.pop(k, None)
+
     def on_key_down(self, key_name: str, now: float) -> str | None:
         """Returns action: 'cancel' | 'toggle' | None."""
+        if key_name == self.hold_key_name and self.recording_mode is None:
+            self._purge_stale_keys(now)
         is_new = key_name not in self.pressed
         self.pressed.add(key_name)
+        self._pressed_at[key_name] = now
 
         if key_name == "esc" and self.recording_mode is not None:
             self.hold_armed = False
@@ -857,6 +871,7 @@ class HotkeyStateMachine:
     def on_key_up(self, key_name: str, now: float | None = None) -> str | None:
         """Returns action: 'stop_hold' | 'toggle' | None."""
         self.pressed.discard(key_name)
+        self._pressed_at.pop(key_name, None)
         if key_name in ("space", "tilde"):
             self._toggle_latched = False
         if key_name == self.hold_key_name:
@@ -1252,6 +1267,8 @@ class VoiceTyperApp:
         self._session_target_win: int | None = None
         self._session_prev_clipboard: str | None = None
         self._session_last_clipboard_written: str | None = None
+        self._clipboard_gen: int = 0
+        self._pending_restore_clipboard: str | None = None
         self._last_injected_len: int = 0
         self._last_injected_win: int | None = None
         self._history_path: Path = LOG_DIR / "history.json"
@@ -1577,10 +1594,18 @@ class VoiceTyperApp:
         self._session_prev_clipboard = None
         self._session_last_clipboard_written = None
         if prev is None or last_written is None or prev == last_written:
+            self._pending_restore_clipboard = None
             return
+
+        gen = self._clipboard_gen
+        self._pending_restore_clipboard = prev
 
         def _restore() -> None:
             time.sleep(0.45)
+            with self._lock:
+                if self._clipboard_gen != gen:
+                    return
+                self._pending_restore_clipboard = None
             if get_clipboard_text() == last_written:
                 set_clipboard_text(prev, transient=False)
 
@@ -1614,10 +1639,14 @@ class VoiceTyperApp:
                 and not ai_polish_auto
             )
 
+            self._clipboard_gen += 1
             self._session_target_win = get_frontmost_window_id()
             self._session_last_clipboard_written = None
             if can_inject_live and bool(self.cfg.get("restore_clipboard", True)) and str(self.cfg.get("typing_method", "clipboard")) == "clipboard":
-                self._session_prev_clipboard = get_clipboard_text()
+                if self._pending_restore_clipboard is not None:
+                    self._session_prev_clipboard = self._pending_restore_clipboard
+                else:
+                    self._session_prev_clipboard = get_clipboard_text()
             else:
                 self._session_prev_clipboard = None
 
@@ -1920,6 +1949,9 @@ class VoiceTyperApp:
                     return
 
                 if not full_text.strip() and cmd != "newline":
+                    if stream_state.typed_in_segment and len(stream_state.typed_in_segment) <= 16 and not stream_state.window_switched:
+                        send_backspaces(len(stream_state.typed_in_segment))
+                    self.logger.info("实时识别为空或静音幻觉已过滤 (音频 %.2fs, rms=%.1f)", elapsed, raw_rms)
                     self._schedule_session_clipboard_restore()
                     self.hud.post("info", text="未识别出有效文字", color="#94a3b8", duration_ms=1400)
                     return

@@ -450,5 +450,30 @@ def test_stable_prefix_fn_hold_never_backspaces_during_hold_and_reconciles_exact
 
 def test_strip_silence_hallucinations_removes_phantom_the() -> None:
     assert tp.postprocess_transcript("The.").text == ""
+    assert tp.postprocess_transcript("Yeah.").text == ""
+    assert tp.postprocess_transcript("Oh.").text == ""
+    assert tp.postprocess_transcript(".").text == ""
+    assert tp.postprocess_transcript("。").text == ""
     assert tp.postprocess_transcript("The.好像在工具界面显示的文字有一点区别。").text == "好像在工具界面显示的文字有一点区别。"
+    assert tp.postprocess_transcript("是否可以简洁一些？Yeah.").text == "是否可以简洁一些？"
+    assert tp.postprocess_transcript("打开项目代码浏览能力。Okay.").text == "打开项目代码浏览能力。"
+    assert tp.postprocess_transcript("OK,你觉得哪个方案比较好？").text == "OK,你觉得哪个方案比较好？"
     assert tp.postprocess_transcript("The quick brown fox.").text == "The quick brown fox."
+
+
+def test_stale_pressed_key_never_permanently_blocks_hold_key() -> None:
+    sm = vt.HotkeyStateMachine(hold_key_name="fn", hold_delay=0.06)
+    # Simulate a leaked/missed keyUp from an old keystroke 5 seconds earlier
+    sm.on_key_down("mac_kc:9", 1.0)
+    assert "mac_kc:9" in sm.pressed
+    # Pressing fn at t=6.0 (> 3.0s stale threshold) purges the leaked key and arms hold-to-talk cleanly!
+    sm.on_key_down("fn", 6.0)
+    assert sm.hold_armed is True
+    assert sm.check_hold_ready(6.08) is True
+
+
+def test_backend_dev_homophone_glossary_from_real_logs() -> None:
+    assert tp.postprocess_transcript("给我拉取最新的 QV 分支，合到 QA 分值。").text == "给我拉取最新的 QA 分支，合到 QA 分支。"
+    assert tp.postprocess_transcript("把 master 同步到本分之，部署到 QOA 分之。").text == "把 master 同步到本分支，部署到 QA 分支。"
+    assert tp.postprocess_transcript("已发布用的 readdis 和线上用的 readdis 是同一个吗？").text == "已发布用的 Redis 和线上用的 Redis 是同一个吗？"
+    assert tp.postprocess_transcript("然后我去不署浴发环境，解释一下 AIA 镜态的影响。").text == "然后我去部署预发环境，解释一下 AI Agent 的影响。"
