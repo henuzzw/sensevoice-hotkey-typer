@@ -364,3 +364,23 @@ def test_save_user_prefs_never_leaks_api_keys(tmp_path: Path) -> None:
     assert "siliconflow_api_key" not in saved
     assert "ai_polish_api_key" not in saved
     assert saved["remove_fillers"] is False
+
+
+def test_builtin_tech_glossary_fixes_mac_and_win_while_protecting_microphone() -> None:
+    res1 = tp.postprocess_transcript("注意要同时兼容麦克和 win 系统。", tech_glossary=True, cjk_spacing=True)
+    assert res1.text == "注意要同时兼容 Mac 和 Win 系统。"
+
+    # Must NEVER break "麦克风" or "麦克白"!
+    res2 = tp.postprocess_transcript("请检查一下麦克风权限，还有麦克白剧本。", tech_glossary=True, cjk_spacing=True)
+    assert res2.text == "请检查一下麦克风权限，还有麦克白剧本。"
+
+    res3 = tp.postprocess_transcript("把代码推到吉特哈布，调一下api接口。", tech_glossary=True, cjk_spacing=True)
+    assert res3.text == "把代码推到 GitHub，调一下 API 接口。"
+
+
+def test_load_config_auto_hold_delay_cross_platform(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"hold_key": "auto", "hold_delay_seconds": "auto"}), encoding="utf-8")
+    cfg = vt.load_config(cfg_path)
+    assert cfg["hold_key"] == vt.DEFAULT_HOLD_KEY
+    assert cfg["hold_delay_seconds"] == vt.DEFAULT_HOLD_DELAY

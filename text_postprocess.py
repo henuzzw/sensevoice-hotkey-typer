@@ -46,6 +46,62 @@ _TRAILING_SEND_RE = re.compile(r"[，,。.\s]+(?:直接发送|回车发送|发�
 # Also allow concise "，发送。" when explicitly separated by comma/period at the end
 _TRAILING_SHORT_SEND_RE = re.compile(r"[，,。.\s]+发送[。.]?$")
 
+# High-precision built-in bilingual tech homophone & casing rules (zero false positives)
+_TECH_HOMOPHONE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    # "麦克" -> "Mac", strictly protecting "麦克风" / "麦克白" / "麦克尔" / "麦克斯" / "麦克韦"
+    (re.compile(r"(?<![麦])麦克(?![风白尔斯韦阿])"), "Mac"),
+    (re.compile(r"温斗斯|温都斯|温道斯"), "Windows"),
+    (re.compile(r"派森"), "Python"),
+    (re.compile(r"吉特哈布|基特哈布|给特哈布"), "GitHub"),
+    (re.compile(r"吉特拉布|基特拉布|给特拉布"), "GitLab"),
+    (re.compile(r"森斯语音"), "SenseVoice"),
+    (re.compile(r"安提格拉维蒂"), "Antigravity"),
+)
+
+_TECH_CASING_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![A-Za-z])macos(?![A-Za-z])", re.IGNORECASE), "macOS"),
+    (re.compile(r"(?<![A-Za-z])mac(?![A-Za-z])", re.IGNORECASE), "Mac"),
+    (re.compile(r"(?<![A-Za-z])ios(?![A-Za-z])", re.IGNORECASE), "iOS"),
+    (re.compile(r"(?<![A-Za-z])windows(?![A-Za-z])", re.IGNORECASE), "Windows"),
+    (re.compile(r"(?<![A-Za-z])win(?![A-Za-z])(?=\s*(?:系统|电脑|端|版|平台|下|上|10|11))", re.IGNORECASE), "Win"),
+    (re.compile(r"(?<![A-Za-z])github(?![A-Za-z])", re.IGNORECASE), "GitHub"),
+    (re.compile(r"(?<![A-Za-z])gitlab(?![A-Za-z])", re.IGNORECASE), "GitLab"),
+    (re.compile(r"(?<![A-Za-z])python(?![A-Za-z])", re.IGNORECASE), "Python"),
+    (re.compile(r"(?<![A-Za-z])api(?![A-Za-z])", re.IGNORECASE), "API"),
+    (re.compile(r"(?<![A-Za-z])cpu(?![A-Za-z])", re.IGNORECASE), "CPU"),
+    (re.compile(r"(?<![A-Za-z])gpu(?![A-Za-z])", re.IGNORECASE), "GPU"),
+    (re.compile(r"(?<![A-Za-z])sql(?![A-Za-z])", re.IGNORECASE), "SQL"),
+    (re.compile(r"(?<![A-Za-z])json(?![A-Za-z])", re.IGNORECASE), "JSON"),
+    (re.compile(r"(?<![A-Za-z])llm(?![A-Za-z])", re.IGNORECASE), "LLM"),
+    (re.compile(r"(?<![A-Za-z])ai(?![A-Za-z])", re.IGNORECASE), "AI"),
+    (re.compile(r"(?<![A-Za-z])ui(?![A-Za-z])", re.IGNORECASE), "UI"),
+    (re.compile(r"(?<![A-Za-z])pr(?![A-Za-z])", re.IGNORECASE), "PR"),
+)
+
+
+def apply_builtin_tech_glossary(text: str) -> str:
+    """
+    Correct common Chinese-English bilingual tech homophones (e.g. '麦克' -> 'Mac' while preserving '麦克风')
+    and normalize standard tech English casing ('win 系统' -> 'Win 系统', 'github' -> 'GitHub').
+    Preserves URLs and email addresses untouched.
+    """
+    if not text:
+        return ""
+
+    def _fix_segment(seg: str) -> str:
+        s = seg
+        for pat, rep in _TECH_HOMOPHONE_RULES:
+            s = pat.sub(rep, s)
+        for pat, rep in _TECH_CASING_RULES:
+            s = pat.sub(rep, s)
+        return s
+
+    parts = _URL_TOKEN_RE.split(text)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        out.append(part if idx % 2 == 1 else _fix_segment(part))
+    return "".join(out)
+
 
 @dataclass(frozen=True)
 class PostprocessResult:
@@ -165,6 +221,7 @@ def postprocess_transcript(
     *,
     remove_fillers: bool = True,
     cjk_spacing: bool = True,
+    tech_glossary: bool = True,
     replacements: dict[str, str] | None = None,
     enable_voice_commands: bool = False,
     is_final: bool = False,
@@ -176,6 +233,8 @@ def postprocess_transcript(
     out = text.strip()
     if replacements:
         out = apply_custom_replacements(out, replacements)
+    if tech_glossary:
+        out = apply_builtin_tech_glossary(out)
     if remove_fillers:
         out = remove_spoken_fillers(out)
     if cjk_spacing:

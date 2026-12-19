@@ -10,8 +10,8 @@
 - **🍎 完整原生 macOS 适配（Apple Silicon M1/M2/M3/M4 极速运行）**：
   - 原生 Cocoa **`NSPanel (NonActivatingPanel)` 双行玻璃悬浮实时字幕胶囊**：置顶悬浮且 100% 不抢输入框焦点、全屏应用上方可见、鼠标点击穿透；
   - 原生 macOS 顶部状态栏 **`NSStatusBar`**（无 Dock 图标、彻底避开 `pystray` + `Tkinter` 在 macOS 的主线程冲突）；
-  - 原生 **`Quartz` 高频快捷键监听 + `NSPasteboard` 瞬时标记（`org.nspasteboard.TransientType`）**：完美兼容微信 Mac（Qt/AppKit）、Electron、VS Code、Antigravity，且绝不污染 Raycast / Alfred / Maccy 剪贴板历史；
-  - 针对 Mac 键盘专门优化的 **按住 `Fn (🌐)` 开始说话，松开 `Fn` 停止**（按住期间自动切换零回删安全实时边说边写，规避 Mac `Fn+Backspace` 变前向删除的暗坑；长段口述另备 `Option + ~` 开关）；Windows 保持 **长按 `CapsLock` 说话、松开停止**。
+  - 原生 **`IOKit (IOHIDManager 0xFF/0x03)` + `Quartz (CGEventTap)` 双路硬件监听 + `NSPasteboard` 瞬时标记（`org.nspasteboard.TransientType`）**：彻底攻克 Apple Silicon 新版 macOS 拦截 `Fn (🌐)` 物理键的底层坑，完美兼容微信 Mac（Qt/AppKit）、Electron、VS Code、Antigravity，且绝不污染 Raycast / Alfred / Maccy 剪贴板历史；
+  - 针对双平台键盘开箱即用：**macOS 按住 `Fn (🌐)` 开始说话、松开 `Fn` 停止**（60ms 极速触发，按住期间自动切换零回删安全实时边说边写，规避 Mac `Fn+Backspace` 变前向删除的暗坑；长段口述另备 `Option + ~` 开关）；**Windows 保持长按 `CapsLock` 说话、松开停止**。
 - **💬 实时悬浮字幕 + 逐字边说边写（4 种模式托盘一键切换）**：
   - **⚡ 逐字边说边写（`diff_patch`，默认，最像微信语音输入）**：每 ~280ms 增量本地推理，底部悬浮胶囊实时滚动双色字幕（白色已定稿 + 蓝色实时尾字），同时往光标处边说边出字；自动暂扣尾标点防止闪烁、停顿 0.65s 自动封口补标点并切段、12s 静音谷值自动切窗，**无静音强制断麦**，支持边说边停顿思考长达 5 分钟；
   - **🛡️ 稳妥前缀边说边写（`stable_prefix`，零回删）**：基于 LocalAgreement-2 稳定前缀算法，只写已连续确认的字符，绝不发 Backspace，适合 Vim / 终端 / 代码编辑器；
@@ -21,7 +21,7 @@
   - **🧹 口语顺滑去口水词**：自动滤掉句首/停顿处的「嗯、呃、啊、那个，、就是说，」及结巴重复，保护正常词句（如「打开那个文件」绝不误删）；
   - **🔤 中英混排自动加空格（盘古之白）**：自动将 `在Mac上耗时50ms` 排版为 `在 Mac 上耗时 50ms`（完整保护 URL / 邮箱）；
   - **🗣️ 轻量语音指令**：句尾说「**换行**」自动插入换行符（在微信里不误发消息）、说「**发送**」直接回车发送、独立说「**撤销上一句**」自动撤回上一句；
-  - **📖 零门槛个人纠偏词库**：在 `config.json` 的 `custom_replacements` 里按需添加 `{"错词": "正词"}`，0ms 自动修正专有名词/人名；
+  - **📖 内置中英科技词典 + 个人纠偏词库**：自带音频首尾静音补白防吞音、高精度中英常见科技词自动纠偏（如自动把 `兼容麦克和 win 系统` 修正为 `兼容 Mac 和 Win 系统`，同时严格保护 `麦克风` 等正常词）与大小写规范（`GitHub` / `API` / `Python`）；还可在 `config.json` 的 `custom_replacements` 里按需补充个人专有名词；
   - **🕒 最近 15 条语音历史子菜单**：状态栏随时一键复制/找回最近 15 句识别结果（< 100 KB 内存）；
   - **✨ AI 一键润色 / 改写（默认关，按需云端 0 本地负载）**：复用免费 SiliconFlow `Qwen2.5-7B-Instruct`（也兼容任意 OpenAI / 本地 Ollama 接口），支持菜单栏一键润色上次口述内容写入剪贴板，或写长邮件时临时开启自动润色。
 - **🛡️ 工程级安全护栏与贴心细节**：

@@ -81,6 +81,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "max_live_backspaces": 12,
     "cancel_erases_live_text": True,
     "enhance_tone_punctuation": True,
+    "enable_tech_glossary": True,
     "remove_fillers": True,
     "cjk_english_spacing": True,
     "voice_commands": True,
@@ -174,6 +175,8 @@ def load_config(typer_cfg_path: Path = DEFAULT_TYPER_CONFIG) -> dict[str, Any]:
                         continue
                     if k == "hold_key" and v == "auto":
                         v = DEFAULT_HOLD_KEY
+                    if k == "hold_delay_seconds" and v == "auto":
+                        v = DEFAULT_HOLD_DELAY
                     cfg[k] = v
         except Exception:
             pass
@@ -296,9 +299,15 @@ class LocalSenseVoiceEngine:
         samples = pcm16_to_float32_samples(pcm_bytes)
         if len(samples) == 0:
             return ""
+        # Pad 120ms leading + 220ms trailing silence so SenseVoice CTC doesn't clip edge consonants (e.g. 'Mac', 'commit')
+        import numpy as np
+
+        lead_pad = np.zeros(int(sample_rate * 0.12), dtype=np.float32)
+        tail_pad = np.zeros(int(sample_rate * 0.22), dtype=np.float32)
+        padded = np.concatenate((lead_pad, samples, tail_pad))
         with self._decode_lock:
             stream = self._recognizer.create_stream()
-            stream.accept_waveform(sample_rate, samples)
+            stream.accept_waveform(sample_rate, padded)
             self._recognizer.decode_stream(stream)
             raw_text = str(stream.result.text or "")
             # Also inspect native sherpa-onnx emotion metadata if exposed by sherpa-onnx >= 1.12
@@ -1301,6 +1310,11 @@ class VoiceTyperApp:
             self._history_path.write_text(json.dumps(self._history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         except Exception:
             pass
+        if self._tray is not None:
+            try:
+                self._tray.update_menu()
+            except Exception:
+                pass
 
     def _get_ai_polish_key(self) -> str:
         return str(self.cfg.get("ai_polish_api_key") or self.cfg.get("siliconflow_api_key") or "").strip()
@@ -1310,6 +1324,7 @@ class VoiceTyperApp:
             raw_text,
             remove_fillers=bool(self.cfg.get("remove_fillers", True)),
             cjk_spacing=bool(self.cfg.get("cjk_english_spacing", True)),
+            tech_glossary=bool(self.cfg.get("enable_tech_glossary", True)),
             replacements=self.cfg.get("custom_replacements") or None,
             enable_voice_commands=bool(self.cfg.get("voice_commands", True)),
             is_final=is_final,
