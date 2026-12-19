@@ -696,8 +696,8 @@ class MacNativeHUDAndTray:
             NSMenuItem,
             NSMutableAttributedString,
             NSPanel,
+            NSPopUpMenuWindowLevel,
             NSStatusBar,
-            NSStatusWindowLevel,
             NSTextField,
             NSVariableStatusItemLength,
             NSView,
@@ -860,7 +860,9 @@ class MacNativeHUDAndTray:
                     panel.setOpaque_(False)
                     panel.setBackgroundColor_(NSColor.clearColor())
                     panel.setHasShadow_(True)
-                    panel.setLevel_(NSStatusWindowLevel)
+                    panel.setFloatingPanel_(True)
+                    panel.setWorksWhenModal_(True)
+                    panel.setLevel_(NSPopUpMenuWindowLevel)
                     panel.setCollectionBehavior_(
                         NSWindowCollectionBehaviorCanJoinAllSpaces
                         | NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -909,9 +911,9 @@ class MacNativeHUDAndTray:
                     self._wave = wave
                     self._layout_panel(expanded=False)
 
-                # 3. 25Hz main-thread timer draining UI command queue
+                # 3. 50Hz main-thread timer draining UI command queue for instant HUD response
                 self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                    0.04, self, "pollTimer:", None, True
+                    0.02, self, "pollTimer:", None, True
                 )
 
             @objc.python_method
@@ -925,7 +927,7 @@ class MacNativeHUDAndTray:
                 else:
                     w, h = 440.0, 50.0
                 x = vf.origin.x + (vf.size.width - w) / 2.0
-                y = vf.origin.y + 52.0
+                y = vf.origin.y + 68.0
                 self._panel.setFrame_display_(NSMakeRect(x, y, w, h), True)
                 self._container.setFrame_(NSMakeRect(0, 0, w, h))
                 if expanded:

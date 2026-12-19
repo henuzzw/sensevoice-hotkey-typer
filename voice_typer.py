@@ -52,6 +52,7 @@ IS_MACOS = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
 
 DEFAULT_HOLD_KEY = "fn" if IS_MACOS else "caps_lock"
+DEFAULT_HOLD_DELAY = 0.06 if IS_MACOS else 0.20
 DEFAULT_TOGGLE_HOTKEY = "⌥+~ / ⌃+⌥+Space" if IS_MACOS else "alt+` / ctrl+alt+space"
 DEFAULT_DOUBLE_TAP_TOGGLE = False
 
@@ -69,8 +70,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "toggle_hotkey": DEFAULT_TOGGLE_HOTKEY,
     "double_tap_toggle": DEFAULT_DOUBLE_TAP_TOGGLE,
     "double_tap_window_seconds": 0.36,
-    "hold_delay_seconds": 0.20,
-    "min_duration_seconds": 0.30,
+    "hold_delay_seconds": DEFAULT_HOLD_DELAY,
+    "min_duration_seconds": 0.25,
     "max_duration_seconds": 300.0,
     "min_rms": 75.0,
     "live_mode": LIVE_MODE_DIFF_PATCH,  # "diff_patch" | "stable_prefix" | "subtitle_only" | "off"
@@ -1582,6 +1583,24 @@ class VoiceTyperApp:
                 norm = min(1.0, math.log1p(rms / 120.0) / 3.8)
                 self.hud.post("level", level=max(0.1, norm))
 
+            if can_inject_live:
+                hint = "边说边写 · 单击停 / Esc取消" if mode == "toggle" else "边说边写 · 松开定稿"
+            elif no_input_box:
+                hint = "未在输入框 · 结束自动写剪贴板"
+            elif ai_polish_auto and use_streaming:
+                hint = "实时字幕 · 结束后 AI 润色上屏"
+            elif use_streaming:
+                hint = "实时字幕 · 松开秒上屏" if mode == "hold" else "实时字幕 · 再按上屏"
+            else:
+                hint = "松开上屏" if mode == "hold" else "再按停 · Esc取消"
+
+            # Show HUD + play cue IMMEDIATELY before CoreAudio opens (~70ms) so press feels instant!
+            now_start = time.monotonic()
+            self._rec_started_at = now_start
+            self._set_tray_color("#ef4444")
+            play_beep_async(680, 40, bool(self.cfg.get("play_beeps", True)), kind="start")
+            self.hud.post("recording", mode=mode, hint=hint, started_at=now_start)
+
             try:
                 self._stream = sd.RawInputStream(
                     samplerate=sr,
@@ -1596,11 +1615,11 @@ class VoiceTyperApp:
                 self.logger.error("打开麦克风失败: %s", exc)
                 self.sm.recording_mode = None
                 self._stream_state = None
+                self._set_tray_color("#22c55e")
                 self.hud.post("info", text=f"麦克风启动失败: {exc}"[:32], color="#ef4444", duration_ms=2500)
                 return
 
             self._is_recording = True
-            self._rec_started_at = time.monotonic()
 
             if stream_state is not None:
                 self._stream_stop_evt = threading.Event()
@@ -1611,26 +1630,12 @@ class VoiceTyperApp:
                 )
                 self._stream_thread.start()
 
-            if can_inject_live:
-                hint = "边说边写 · 单击停 / Esc取消" if mode == "toggle" else "边说边写 · 松开定稿"
-            elif no_input_box:
-                hint = "未在输入框 · 结束自动写剪贴板"
-            elif ai_polish_auto and use_streaming:
-                hint = "实时字幕 · 结束后 AI 润色上屏"
-            elif use_streaming:
-                hint = "实时字幕 · 松开秒上屏" if mode == "hold" else "实时字幕 · 再按上屏"
-            else:
-                hint = "松开上屏" if mode == "hold" else "再按停 · Esc取消"
-
             self.logger.info(
                 "开始语音录入 (mode=%s, live_mode=%s, live_inject=%s)",
                 mode,
                 live_mode if use_streaming else "batch",
                 can_inject_live,
             )
-            self._set_tray_color("#ef4444")
-            play_beep_async(680, 40, bool(self.cfg.get("play_beeps", True)), kind="start")
-            self.hud.post("recording", mode=mode, hint=hint, started_at=self._rec_started_at)
 
     def _streaming_loop(self, state: StreamingSessionState, stop_evt: threading.Event) -> None:
         interval = max(0.15, float(self.cfg.get("stream_interval_ms", 280)) / 1000.0)
@@ -1776,15 +1781,17 @@ class VoiceTyperApp:
 
             # ---------- Streaming / Live-Subtitle Finalization Path ----------
             if stream_state is not None:
+                raw_rms = compute_pcm16_rms(pcm)
                 if elapsed < min_dur and stream_state.total_typed_chars == 0 and not stream_state.committed_segments:
-                    self.logger.info("录音过短 (%.2fs)，忽略", elapsed)
+                    self.logger.info("录音过短 (%.2fs, rms=%.1f)，提示用户按住说话", elapsed, raw_rms)
                     self._schedule_session_clipboard_restore()
-                    self.hud.post("hide")
+                    self.hud.post("info", text=f"请按住说话（刚才仅按了 {elapsed:.1f}s）", color="#94a3b8", duration_ms=1300)
                     return
-                if stream_state.total_typed_chars == 0 and not stream_state.committed_segments and compute_pcm16_rms(pcm) < min_rms:
-                    self.logger.info("静音/音量过低，跳过识别")
+                if stream_state.total_typed_chars == 0 and not stream_state.committed_segments and raw_rms < min_rms:
+                    self.logger.info("静音/音量过低 (%.2fs, rms=%.1f < %.1f)，跳过识别", elapsed, raw_rms, min_rms)
                     self._schedule_session_clipboard_restore()
-                    self.hud.post("info", text="未检测到清晰人声", color="#94a3b8", duration_ms=1300)
+                    msg = "麦克风无声音（请检查系统麦克风权限）" if raw_rms < 1.0 else "未检测到清晰人声"
+                    self.hud.post("info", text=msg, color="#f59e0b" if raw_rms < 1.0 else "#94a3b8", duration_ms=1800)
                     return
 
                 self._set_tray_color("#f59e0b")
@@ -2131,6 +2138,8 @@ class VoiceTyperApp:
                     was_down = prev_down.get(kname, False)
                     if down != was_down:
                         prev_down[kname] = down
+                        if kname == self.sm.hold_key_name:
+                            self.logger.info("macOS 按键事件: %s %s (pressed=%s)", kname, "DOWN" if down else "UP", sorted(self.sm.pressed))
                         if down:
                             action = self.sm.on_key_down(kname, now)
                             if action == "cancel":
