@@ -477,3 +477,156 @@ def test_backend_dev_homophone_glossary_from_real_logs() -> None:
     assert tp.postprocess_transcript("把 master 同步到本分之，部署到 QOA 分之。").text == "把 master 同步到本分支，部署到 QA 分支。"
     assert tp.postprocess_transcript("已发布用的 readdis 和线上用的 readdis 是同一个吗？").text == "已发布用的 Redis 和线上用的 Redis 是同一个吗？"
     assert tp.postprocess_transcript("然后我去不署浴发环境，解释一下 AIA 镜态的影响。").text == "然后我去部署预发环境，解释一下 AI Agent 的影响。"
+
+
+def test_dec20_log_homophones_and_mid_phrase_en_filler_without_false_positives() -> None:
+    # Mid-phrase un-comma'd thinking '嗯' removed, while real '嗯哼' and standalone '嗯。' are preserved
+    assert tp.postprocess_transcript("此外，关于嗯记忆上也更新一下。").text == "此外，关于记忆上也更新一下。"
+    assert tp.postprocess_transcript("他嗯哼了一声。").text == "他嗯哼了一声。"
+    assert tp.postprocess_transcript("嗯。").text == "嗯。"
+
+    # 'm克' -> 'Mac' while protecting numeric '100m' / '500克' and streaming partial 'm克' holdback
+    assert tp.postprocess_transcript("是不是 Windows 和 m 克都有该问题。", is_final=True).text == "是不是 Windows 和 Mac 都有该问题。"
+    assert tp.postprocess_transcript("右下角小小的m克", is_final=False).text == "右下角小小的 m 克"
+    assert tp.postprocess_transcript("跑了100m消耗500克。", is_final=True).text == "跑了 100m 消耗 500 克。"
+
+    # git worktree & git push & retry homophones
+    assert tp.postprocess_transcript("建立新的 work tree，不了解 work 吹，在我可吹，有了 worker train。").text == (
+        "建立新的 worktree，不了解 worktree，在 worktree，有了 worktree。"
+    )
+    assert tp.postprocess_transcript("并铺视到远程，提交 p 制到远端。").text == "并 push 到远程，提交 push 到远端。"
+    assert tp.postprocess_transcript("重事会造成什么止损吗？").text == "重试会造成什么止损吗？"
+
+    # Chat '会话' fixed in unmistakable session contexts while strictly preserving 'AI 绘画 / 当前绘画的模型'
+    assert tp.postprocess_transcript("如何看当前绘画的上下文占用率？").text == "如何看当前会话的上下文占用率？"
+    assert tp.postprocess_transcript("这个最后一个会画里也有日志问题，看一下绘画中最后一个报错。").text == (
+        "这个最后一个会话里也有日志问题，看一下会话中最后一个报错。"
+    )
+    assert tp.postprocess_transcript("测试一下 AI 绘画和当前绘画的模型风格。").text == "测试一下 AI 绘画和当前绘画的模型风格。"
+
+
+def test_long_utterance_soft_split_skips_mid_word_and_carries_diverged_tail_on_hard_split() -> None:
+    state = sa.StreamingSessionState(
+        live_mode=sa.LIVE_MODE_STABLE_PREFIX,
+        min_rms=75.0,
+        pause_commit_seconds=1.2,
+        max_segment_seconds=4.0,
+        hard_max_segment_seconds=8.0,
+        can_inject_live=True,
+        allow_live_backspaces=False,
+    )
+    typed_box = ""
+
+    def apply_to_box(patch: sa.LivePatch) -> None:
+        nonlocal typed_box
+        if patch.backspaces:
+            typed_box = typed_box[: -patch.backspaces]
+        typed_box += patch.insert_text
+
+    # 1. Continuous loud speech at 5.0s (> soft 4.0s, < hard 8.0s, NO quiet valley): MUST NOT chop mid-word!
+    pcm = _make_pcm(2.5, amplitude=1400)
+    state.observe_audio_energy(1400.0, 2.5)
+    o1 = state.process_partial(pcm, 2.5, lambda b, sr: "前面长句的实体。")
+    assert o1 is not None
+    apply_to_box(o1.patch)
+
+    pcm += _make_pcm(2.0, amplitude=1400)  # 4.5s continuous loud audio (> soft 4.0s, no pause valley!)
+    state.observe_audio_energy(1400.0, 4.5)
+    o2 = state.process_partial(pcm, 4.5, lambda b, sr: "前面长句的实体内容。")
+    assert o2 is not None
+    assert o2.segment_advanced_to_byte is None  # Soft-split refused to chop through loud speech!
+    apply_to_box(o2.patch)
+
+    pcm += _make_pcm(1.0, amplitude=1400)  # 5.5s continuous loud audio -> confirms '实体' into typed_box!
+    state.observe_audio_energy(1400.0, 5.5)
+    o2b = state.process_partial(pcm, 5.5, lambda b, sr: "前面长句的实体内容还在继续。")
+    assert o2b is not None and o2b.segment_advanced_to_byte is None
+    apply_to_box(o2b.patch)
+    assert typed_box.startswith("前面长句的实体")
+
+    # 2. Reach hard ceiling (8.5s) with a brief breath valley while hypothesis revised "实体" -> "实际":
+    #    Because Fn is held (`allow_live_backspaces=False`), it commits LCP "前面长句的" and carries "实际..." vs "实体..."!
+    pcm += _make_pcm(2.5, amplitude=1400) + _make_pcm(0.5, amplitude=10)
+    state.observe_audio_energy(1400.0, 8.0)
+    state.observe_audio_energy(10.0, 8.5)
+    o3 = state.process_partial(pcm, 8.5, lambda b, sr: "前面长句的实际内容还在继续，")
+    assert o3 is not None
+    assert o3.segment_advanced_to_byte is not None
+    assert o3.patch.backspaces == 0
+    apply_to_box(o3.patch)
+    assert state.committed_text() == "前面长句的实"
+    assert state.carried_target_prefix.startswith("际")
+
+    # 3. Continue speaking Segment 2 and release Fn -> finalize() reconciles the carried divergence 100% cleanly!
+    pcm += _make_pcm(1.0, amplitude=1400)
+    state.observe_audio_energy(1400.0, 9.5)
+    fin = state.finalize(pcm, lambda b, sr: "下半句无缝衔接。")
+    apply_to_box(fin.patch)
+    assert typed_box == fin.subtitle_committed == "前面长句的实际内容还在继续，下半句无缝衔接。"
+
+
+def test_silent_tail_finalize_reuses_exact_decoded_pcm_slice_for_zero_cost_cache_hit() -> None:
+    state = sa.StreamingSessionState(live_mode=sa.LIVE_MODE_DIFF_PATCH, min_rms=75.0)
+    speech_pcm = _make_pcm(1.2, amplitude=1500)
+    state.observe_audio_energy(1500.0, 1.2)
+    seen_lengths: list[int] = []
+
+    def tracking_asr(b: bytes, sr: int) -> str:
+        seen_lengths.append(len(b))
+        return "极速松手测试。"
+
+    state.process_partial(speech_pcm, 1.2, tracking_asr)
+    # Add 0.20s of quiet finger-release silence (< 0.36s) -> finalize passes exact speech_pcm length!
+    full_with_release_silence = speech_pcm + _make_pcm(0.20, amplitude=5)
+    state.finalize(full_with_release_silence, tracking_asr)
+    assert seen_lengths == [len(speech_pcm), len(speech_pcm)]
+
+
+def test_hardware_key_state_callback_purges_ghost_keys_immediately() -> None:
+    live_down: set[str] = set()
+    sm = vt.HotkeyStateMachine(
+        hold_key_name="fn",
+        hold_delay=0.06,
+        is_key_physically_down=lambda k: k in live_down,
+    )
+    # KeyDown received for W (mac_kc:13), then KeyUp was swallowed by Cmd+W / IME 100ms ago
+    live_down.add("mac_kc:13")
+    sm.on_key_down("mac_kc:13", 1.00)
+    live_down.discard("mac_kc:13")  # Physically released, but no OS KeyUp arrived!
+
+    # User presses Fn just 0.15s later (< 1.8s max_age): hardware callback evicts ghost key immediately!
+    live_down.add("fn")
+    sm.on_key_down("fn", 1.15)
+    assert sm.pressed == {"fn"}
+    assert sm.hold_armed is True
+    assert sm.check_hold_ready(1.22) is True
+
+
+def test_clipboard_tuple_inheritance_survives_short_tap_cancel(monkeypatch) -> None:
+    fake_cb = {"text": "ORIGINAL_USER_CLIPBOARD"}
+    monkeypatch.setattr(vt, "get_clipboard_text", lambda: fake_cb["text"])
+    monkeypatch.setattr(vt, "set_clipboard_text", lambda txt, transient=False: fake_cb.__setitem__("text", txt) or True)
+
+    logger = vt.logging.getLogger("test_cb")
+    cfg = dict(vt.DEFAULT_SETTINGS)
+    cfg["show_hud"] = False
+    app = vt.VoiceTyperApp(cfg, logger)
+
+    # Simulate Session 1 having saved ORIGINAL_USER_CLIPBOARD and written "第一句上屏"
+    fake_cb["text"] = "第一句上屏"
+    app._clipboard_gen = 1
+    app._session_prev_clipboard = "ORIGINAL_USER_CLIPBOARD"
+    app._session_last_clipboard_written = "第一句上屏"
+    app._schedule_session_clipboard_restore()
+    assert app._pending_restore_clipboard == ("ORIGINAL_USER_CLIPBOARD", "第一句上屏")
+
+    # Within 0.1s (before 0.45s timer fires), Session 2 starts and immediately cancels/aborts with 0 new writes
+    app._clipboard_gen += 1
+    app._session_prev_clipboard, app._session_last_clipboard_written = app._pending_restore_clipboard
+    # Session 2 aborts ("录音过短") without writing anything new, calling _schedule_session_clipboard_restore()
+    app._schedule_session_clipboard_restore()
+    assert app._pending_restore_clipboard == ("ORIGINAL_USER_CLIPBOARD", "第一句上屏")
+    import time
+
+    time.sleep(0.52)
+    assert fake_cb["text"] == "ORIGINAL_USER_CLIPBOARD"

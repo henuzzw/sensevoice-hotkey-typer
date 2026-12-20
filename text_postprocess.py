@@ -25,6 +25,10 @@ _LEADING_FILLER_RE = re.compile(
 _MID_FILLER_RE = re.compile(
     r"([，,；;。！？])\s*(?:嗯+|呃+|额+|唔+|那个|就是说|怎么说呢|然后呢)\s*([，,、])"
 )
+# One-sided punctuation or un-comma'd mid-phrase thinking grunts (e.g. "此外，关于嗯记忆上也更新一下")
+_LEFT_PUNCT_GRUNT_RE = re.compile(r"([，,；;。！？])\s*(?:嗯+|唔+|呃+(?!逆))\s*(?=[\u4e00-\u9fff])")
+_RIGHT_PUNCT_GRUNT_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s*(?:嗯+|唔+)\s*([，,、])")
+_BARE_MID_EN_FILLER_RE = re.compile(r"(?<=[\u4e00-\u9fff])嗯+(?![哼呐啊哦呀吧呢嘛])(?=[\u4e00-\u9fff])")
 
 # Repeated consecutive oral stutters: "就是就是" -> "就是", "那个那个" -> "那个"
 _STUTTER_REPEAT_RE = re.compile(r"(就是|然后|但是|所以|因为|其实|如果|我觉得)\1+")
@@ -46,16 +50,30 @@ _TRAILING_SEND_RE = re.compile(r"[，,。.\s]+(?:直接发送|回车发送|发�
 # Also allow concise "，发送。" when explicitly separated by comma/period at the end
 _TRAILING_SHORT_SEND_RE = re.compile(r"[，,。.\s]+发送[。.]?$")
 
+# Trailing partial holdback pattern so streaming partials ending in "麦克" / "m克" don't flip to "Mac" before "风" arrives
+_TRAILING_MAC_PARTIAL_RE = re.compile(r"(?:(?<![麦])麦克|(?<![0-9A-Za-z])[mM]\s*克)$")
+
 # High-precision built-in bilingual tech homophone & casing rules (zero false positives)
 _TECH_HOMOPHONE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    # "麦克" -> "Mac", strictly protecting "麦克风" / "麦克白" / "麦克尔" / "麦克斯" / "麦克韦"
+    # "麦克" / "m克" -> "Mac", strictly protecting "麦克风" / "麦克白" / "麦克尔" / "麦克斯" / "麦克韦" & numeric units
     (re.compile(r"(?<![麦])麦克(?![风白尔斯韦阿])"), "Mac"),
+    (re.compile(r"(?<![0-9A-Za-z])[mM]\s*克(?![风白尔斯韦阿])"), "Mac"),
     (re.compile(r"温斗斯|温都斯|温道斯"), "Windows"),
     (re.compile(r"派森"), "Python"),
     (re.compile(r"吉特哈布|基特哈布|给特哈布"), "GitHub"),
     (re.compile(r"吉特拉布|基特拉布|给特拉布"), "GitLab"),
     (re.compile(r"森斯语音"), "SenseVoice"),
     (re.compile(r"安提格拉维蒂"), "Antigravity"),
+    (re.compile(r"(?<![A-Za-z])work\s+tree(?![A-Za-z])", re.IGNORECASE), "worktree"),
+    (re.compile(r"(?<![A-Za-z])work\s*吹"), "worktree"),
+    (re.compile(r"我可吹"), "worktree"),
+    (re.compile(r"(?<![A-Za-z])worker\s+train(?![A-Za-z])", re.IGNORECASE), "worktree"),
+    (re.compile(r"(?:铺视|铺设|[pP]\s*制)到(?=远[程端])"), "push 到"),
+    (re.compile(r"会画(?=[里中]|的?(?:上下文|日志|历史|记录|窗口|列表|消息|摘要))"), "会话"),
+    (re.compile(r"(最后一个|上一个|下一个|新建|切到|打开)(?:会画|绘画)(?=[里中。！？，,\s]|$)"), r"\1会话"),
+    (re.compile(r"(当前|本|这个|上个|历史|聊天)绘画(?=的?(?:上下文|日志|历史|记录|窗口|列表|Token|token|消息|摘要))"), r"\1会话"),
+    (re.compile(r"绘画(?=的上下文|上下文|[里中]最后一个)"), "会话"),
+    (re.compile(r"重事(?=会|逻辑|机制|策略|次数|失败|能力|任务)"), "重试"),
     (re.compile(r"(?:QA|QOA|KOA|QV)\s*(?:分值|分制|分之)"), "QA 分支"),
     (re.compile(r"(?:QOA|KOA|QV)\s*分支"), "QA 分支"),
     (re.compile(r"本分之"), "本分支"),
@@ -100,11 +118,12 @@ def apply_builtin_tech_glossary(text: str, *, is_final: bool = True) -> str:
     def _fix_segment(seg: str, *, segment_is_tail: bool) -> str:
         s = seg
         for idx, (pat, rep) in enumerate(_TECH_HOMOPHONE_RULES):
-            if idx == 0 and not is_final and segment_is_tail:
-                # Hold back '麦克' -> 'Mac' if '麦克' is right at the trailing edge of an incomplete partial
+            if idx in (0, 1) and not is_final and segment_is_tail:
+                # Hold back '麦克' / 'm克' -> 'Mac' if right at the trailing edge of an incomplete partial
                 stripped_tail = s.rstrip("。！？.!?,，、；;：: ")
-                if stripped_tail.endswith("麦克"):
-                    prefix_cut = len(stripped_tail) - 2
+                m_tail = _TRAILING_MAC_PARTIAL_RE.search(stripped_tail)
+                if m_tail:
+                    prefix_cut = m_tail.start()
                     s = pat.sub(rep, s[:prefix_cut]) + s[prefix_cut:]
                     continue
             s = pat.sub(rep, s)
@@ -140,11 +159,14 @@ def remove_spoken_fillers(text: str) -> str:
     while prev != out:
         prev = out
         out = _LEADING_FILLER_RE.sub("", out).lstrip("，,、 ")
-    # Remove comma-bounded mid-sentence fillers
+    # Remove comma-bounded and mid-phrase grunt fillers
     prev = None
     while prev != out:
         prev = out
         out = _MID_FILLER_RE.sub(r"\1", out)
+        out = _LEFT_PUNCT_GRUNT_RE.sub(r"\1", out)
+        out = _RIGHT_PUNCT_GRUNT_RE.sub(r"\1", out)
+    out = _BARE_MID_EN_FILLER_RE.sub("", out)
     # Collapse consecutive stutters
     out = _STUTTER_REPEAT_RE.sub(r"\1", out)
     # Remove orphan leading punctuation left behind after cleanup

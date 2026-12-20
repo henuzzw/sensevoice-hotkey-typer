@@ -77,9 +77,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "live_mode": LIVE_MODE_DIFF_PATCH,  # "diff_patch" | "stable_prefix" | "subtitle_only" | "off"
     "stream_interval_ms": 280,
     "pause_commit_seconds": 1.20,
-    "max_segment_seconds": 12.0,
+    "max_segment_seconds": 14.0,
+    "hard_max_segment_seconds": 28.0,
     "max_live_backspaces": 12,
-    "max_final_backspaces": 24,
+    "max_final_backspaces": 32,
     "cancel_erases_live_text": True,
     "enhance_tone_punctuation": True,
     "enable_tech_glossary": True,
@@ -252,6 +253,7 @@ class LocalSenseVoiceEngine:
         self._recognizer: Any = None
         self._lock = threading.Lock()
         self._decode_lock = threading.Lock()
+        self._last_decode_cache: tuple[bytes, int, bool, str] | None = None
         self.load_error: str | None = None
         self.last_emotion: str = "NEUTRAL"
 
@@ -297,6 +299,9 @@ class LocalSenseVoiceEngine:
     def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000, *, enhance_punctuation: bool = True) -> str:
         if not self.ensure_loaded():
             raise RuntimeError(f"本地 SenseVoice 模型未就绪: {self.load_error or '缺少模型文件'}")
+        cache = self._last_decode_cache
+        if cache is not None and cache[1] == sample_rate and cache[2] == enhance_punctuation and cache[0] == pcm_bytes:
+            return cache[3]
         samples = pcm16_to_float32_samples(pcm_bytes)
         if len(samples) == 0:
             return ""
@@ -307,6 +312,9 @@ class LocalSenseVoiceEngine:
         tail_pad = np.zeros(int(sample_rate * 0.22), dtype=np.float32)
         padded = np.concatenate((lead_pad, samples, tail_pad))
         with self._decode_lock:
+            cache = self._last_decode_cache
+            if cache is not None and cache[1] == sample_rate and cache[2] == enhance_punctuation and cache[0] == pcm_bytes:
+                return cache[3]
             stream = self._recognizer.create_stream()
             stream.accept_waveform(sample_rate, padded)
             self._recognizer.decode_stream(stream)
@@ -317,6 +325,8 @@ class LocalSenseVoiceEngine:
                 raw_text = f"<|{emotion_attr}|>{raw_text}"
             polished, mood = polish_transcript_tone(raw_text, enhance_punctuation=enhance_punctuation)
             self.last_emotion = mood
+            if len(pcm_bytes) <= 1_024_000:
+                self._last_decode_cache = (pcm_bytes, sample_rate, enhance_punctuation, polished)
             return polished
 
 
@@ -500,10 +510,25 @@ def is_process_admin() -> bool:
     return False
 
 
+_WIN_CHORD_CHECK_VKS: tuple[int, ...] = (
+    (0x08, 0x09, 0x0D)  # Backspace, Tab, Enter
+    + tuple(range(0x21, 0x29))  # PgUp, PgDn, End, Home, Left, Up, Right, Down
+    + tuple(range(0x30, 0x5B))  # 0-9, A-Z
+    + tuple(range(0x70, 0x7C))  # F1-F12
+)
+
+
 def is_vk_down(vk: int) -> bool:
     if not IS_WINDOWS:
         return False
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def any_other_win_vk_down(exclude_vks: set[int]) -> bool:
+    """Fast check whether any non-excluded alphanumeric/nav/F-key is held on Windows (chord cancellation)."""
+    if not IS_WINDOWS:
+        return False
+    return any((vk not in exclude_vks) and bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in _WIN_CHORD_CHECK_VKS)
 
 
 def get_frontmost_window_id() -> int | None:
@@ -786,11 +811,13 @@ class HotkeyStateMachine:
         *,
         double_tap_toggle: bool = False,
         double_tap_window: float = 0.36,
+        is_key_physically_down: Any = None,
     ) -> None:
         self.hold_key_name = hold_key_name
         self.hold_delay = hold_delay
         self.double_tap_toggle = double_tap_toggle
         self.double_tap_window = double_tap_window
+        self.is_key_physically_down = is_key_physically_down
         self.pressed: set[str] = set()
         self._pressed_at: dict[str, float] = {}
         self.hold_armed: bool = False
@@ -801,12 +828,25 @@ class HotkeyStateMachine:
         self._hold_dirty: bool = False
         self._last_quick_tap_at: float = -10.0
 
-    def _purge_stale_keys(self, now: float, max_age: float = 3.0) -> None:
-        """Evict stuck non-hold keys whose OS keyUp event was missed so hold_key never gets permanently blocked."""
-        stale = [
-            k for k in self.pressed
-            if k != self.hold_key_name and (now - self._pressed_at.get(k, now)) > max_age
-        ]
+    def _purge_stale_keys(self, now: float, max_age: float = 1.8) -> None:
+        """
+        Evict stuck non-hold keys whose OS keyUp event was swallowed (e.g. Cmd+Key shortcuts, IME popups,
+        or window switches) using live hardware key state when available, plus a max_age fallback.
+        """
+        check_fn = self.is_key_physically_down
+        stale = []
+        for k in self.pressed:
+            if k == self.hold_key_name:
+                continue
+            if check_fn is not None:
+                try:
+                    if not bool(check_fn(k)):
+                        stale.append(k)
+                        continue
+                except Exception:
+                    pass
+            if (now - self._pressed_at.get(k, now)) > max_age:
+                stale.append(k)
         for k in stale:
             self.pressed.discard(k)
             self._pressed_at.pop(k, None)
@@ -1248,6 +1288,7 @@ class VoiceTyperApp:
         self.logger = logger
         self._lock = threading.Lock()
         self._audio_lock = threading.Lock()
+        self._audio_device_lock = threading.Lock()
         self._stream: Any = None
         self._chunks: list[bytes] = []
         self._rec_started_at: float = 0.0
@@ -1268,7 +1309,7 @@ class VoiceTyperApp:
         self._session_prev_clipboard: str | None = None
         self._session_last_clipboard_written: str | None = None
         self._clipboard_gen: int = 0
-        self._pending_restore_clipboard: str | None = None
+        self._pending_restore_clipboard: tuple[str, str] | None = None
         self._last_injected_len: int = 0
         self._last_injected_win: int | None = None
         self._history_path: Path = LOG_DIR / "history.json"
@@ -1281,6 +1322,7 @@ class VoiceTyperApp:
             hold_delay=float(cfg.get("hold_delay_seconds", 0.20)),
             double_tap_toggle=bool(cfg.get("double_tap_toggle", DEFAULT_DOUBLE_TAP_TOGGLE)),
             double_tap_window=float(cfg.get("double_tap_window_seconds", 0.36)),
+            is_key_physically_down=(macos_plat.is_key_name_down if (IS_MACOS and macos_plat is not None) else None),
         )
         self._local_engine = LocalSenseVoiceEngine(
             Path(str(cfg.get("local_model_dir") or DEFAULT_LOCAL_MODEL_DIR)),
@@ -1587,18 +1629,19 @@ class VoiceTyperApp:
         return engine_pref in ("auto", "local") and self._local_engine.is_available()
 
     def _schedule_session_clipboard_restore(self) -> None:
-        if not bool(self.cfg.get("restore_clipboard", True)):
-            return
-        prev = self._session_prev_clipboard
-        last_written = self._session_last_clipboard_written
-        self._session_prev_clipboard = None
-        self._session_last_clipboard_written = None
-        if prev is None or last_written is None or prev == last_written:
-            self._pending_restore_clipboard = None
-            return
-
-        gen = self._clipboard_gen
-        self._pending_restore_clipboard = prev
+        with self._lock:
+            prev = self._session_prev_clipboard
+            last_written = self._session_last_clipboard_written
+            self._session_prev_clipboard = None
+            self._session_last_clipboard_written = None
+            if not bool(self.cfg.get("restore_clipboard", True)):
+                self._pending_restore_clipboard = None
+                return
+            if prev is None or last_written is None or prev == last_written:
+                self._pending_restore_clipboard = None
+                return
+            gen = self._clipboard_gen
+            self._pending_restore_clipboard = (prev, last_written)
 
         def _restore() -> None:
             time.sleep(0.45)
@@ -1616,6 +1659,8 @@ class VoiceTyperApp:
 
         with self._lock:
             if self._is_recording or self._is_transcribing:
+                if mode == "hold" and not self._is_recording:
+                    self.sm.recording_mode = None
                 return
             with self._audio_lock:
                 self._chunks = []
@@ -1641,14 +1686,17 @@ class VoiceTyperApp:
 
             self._clipboard_gen += 1
             self._session_target_win = get_frontmost_window_id()
-            self._session_last_clipboard_written = None
-            if can_inject_live and bool(self.cfg.get("restore_clipboard", True)) and str(self.cfg.get("typing_method", "clipboard")) == "clipboard":
-                if self._pending_restore_clipboard is not None:
-                    self._session_prev_clipboard = self._pending_restore_clipboard
-                else:
-                    self._session_prev_clipboard = get_clipboard_text()
+            want_restore_cb = bool(self.cfg.get("restore_clipboard", True)) and str(self.cfg.get("typing_method", "clipboard")) == "clipboard"
+            if self._pending_restore_clipboard is not None:
+                # Inherit BOTH original user clipboard AND last tool-written value so a quick short-tap/silent
+                # cancellation within 0.45s still restores the original clipboard instead of losing it!
+                self._session_prev_clipboard, self._session_last_clipboard_written = self._pending_restore_clipboard
+            elif can_inject_live and want_restore_cb:
+                self._session_prev_clipboard = get_clipboard_text()
+                self._session_last_clipboard_written = None
             else:
                 self._session_prev_clipboard = None
+                self._session_last_clipboard_written = None
 
             if use_streaming:
                 # While physically holding Fn on macOS, disable live backspaces & use stable_prefix
@@ -1667,9 +1715,10 @@ class VoiceTyperApp:
                     sample_rate=sr,
                     min_rms=float(self.cfg.get("min_rms", 75.0)),
                     pause_commit_seconds=float(self.cfg.get("pause_commit_seconds", 1.20)),
-                    max_segment_seconds=float(self.cfg.get("max_segment_seconds", 12.0)),
+                    max_segment_seconds=float(self.cfg.get("max_segment_seconds", 14.0)),
+                    hard_max_segment_seconds=float(self.cfg.get("hard_max_segment_seconds", 28.0)),
                     max_live_backspaces=int(self.cfg.get("max_live_backspaces", 12)),
-                    max_final_backspaces=int(self.cfg.get("max_final_backspaces", 24)),
+                    max_final_backspaces=int(self.cfg.get("max_final_backspaces", 32)),
                     can_inject_live=can_inject_live,
                     allow_live_backspaces=not backspace_conflict,
                 )
@@ -1678,6 +1727,8 @@ class VoiceTyperApp:
             self._stream_state = stream_state
 
             def _audio_cb(indata: bytes, frames: int, time_info: Any, status: Any) -> None:
+                if not self._is_recording:
+                    return
                 raw = bytes(indata)
                 with self._audio_lock:
                     self._chunks.append(raw)
@@ -1706,24 +1757,26 @@ class VoiceTyperApp:
             self.hud.post("recording", mode=mode, hint=hint, started_at=now_start)
 
             try:
-                self._stream = sd.RawInputStream(
-                    samplerate=sr,
-                    channels=ch,
-                    dtype="int16",
-                    blocksize=int(sr * 0.05),
-                    device=dev,
-                    callback=_audio_cb,
-                )
-                self._stream.start()
+                self._is_recording = True
+                with self._audio_device_lock:
+                    self._stream = sd.RawInputStream(
+                        samplerate=sr,
+                        channels=ch,
+                        dtype="int16",
+                        blocksize=int(sr * 0.05),
+                        device=dev,
+                        callback=_audio_cb,
+                    )
+                    self._stream.start()
             except Exception as exc:
+                self._is_recording = False
                 self.logger.error("打开麦克风失败: %s", exc)
                 self.sm.recording_mode = None
                 self._stream_state = None
+                self._schedule_session_clipboard_restore()
                 self._set_tray_color("#22c55e")
                 self.hud.post("info", text=f"麦克风启动失败: {exc}"[:32], color="#ef4444", duration_ms=2500)
                 return
-
-            self._is_recording = True
 
             if stream_state is not None:
                 self._stream_stop_evt = threading.Event()
@@ -1749,6 +1802,8 @@ class VoiceTyperApp:
             return
 
         while not stop_evt.wait(interval):
+            if stop_evt.is_set():
+                break
             with self._audio_lock:
                 if not self._chunks:
                     continue
@@ -1834,14 +1889,14 @@ class VoiceTyperApp:
         with self._lock:
             if not self._is_recording:
                 return
-            self._close_stream_locked()
+            self._is_recording = False
+            self._is_transcribing = True
+            self.sm.recording_mode = None
             with self._audio_lock:
                 pcm = b"".join(self._chunks)
                 self._chunks = []
             elapsed = time.monotonic() - self._rec_started_at
-            self._is_recording = False
-            self._is_transcribing = True
-            self.sm.recording_mode = None
+            self._close_stream_locked(async_close=True)
             stream_state = self._stream_state
             stream_stop = self._stream_stop_evt
             stream_thread = self._stream_thread
@@ -1859,14 +1914,24 @@ class VoiceTyperApp:
             daemon=True,
         ).start()
 
-    def _close_stream_locked(self) -> None:
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
+    def _close_stream_locked(self, *, async_close: bool = False) -> None:
+        stream = self._stream
+        self._stream = None
+        if stream is None:
+            return
+
+        def _do_close() -> None:
+            with self._audio_device_lock:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+
+        if async_close:
+            threading.Thread(target=_do_close, daemon=True).start()
+        else:
+            _do_close()
 
     def _process_audio_worker(
         self,
@@ -1877,7 +1942,7 @@ class VoiceTyperApp:
     ) -> None:
         try:
             if stream_thread is not None and stream_thread.is_alive():
-                stream_thread.join(timeout=2.0)
+                stream_thread.join(timeout=0.6)
 
             min_dur = float(self.cfg.get("min_duration_seconds", 0.30))
             min_rms = float(self.cfg.get("min_rms", 75.0))
@@ -1973,17 +2038,18 @@ class VoiceTyperApp:
                         decode_seconds=outcome.decode_seconds,
                     )
 
-                # Smart clipboard fallback if user is NOT in an editable input box (or macOS Accessibility not granted)
-                ax_ready = (not IS_MACOS) or (macos_plat is not None and macos_plat.is_accessibility_trusted(prompt=False))
-                input_state = (
-                    detect_focused_input_state()
-                    if bool(self.cfg.get("clipboard_fallback_if_no_input", True))
-                    else "unknown"
-                )
-                clipboard_only = (
-                    stream_state.total_typed_chars == 0
-                    and (not ax_ready or input_state == "non_editable")
-                )
+                # Smart clipboard fallback if user is NOT in an editable input box (or macOS Accessibility not granted).
+                # Skip cross-process AX IPC completely when streaming already typed characters into the input box!
+                clipboard_only = False
+                ax_ready = True
+                if stream_state.total_typed_chars == 0:
+                    ax_ready = (not IS_MACOS) or (macos_plat is not None and macos_plat.is_accessibility_trusted(prompt=False))
+                    input_state = (
+                        detect_focused_input_state()
+                        if bool(self.cfg.get("clipboard_fallback_if_no_input", True))
+                        else "unknown"
+                    )
+                    clipboard_only = (not ax_ready) or (input_state == "non_editable")
 
                 if clipboard_only:
                     self._session_prev_clipboard = None
@@ -2048,11 +2114,13 @@ class VoiceTyperApp:
             # ---------- Classic Batch / Cloud Fallback Path ----------
             if elapsed < min_dur or not pcm:
                 self.logger.info("录音过短 (%.2fs)，忽略", elapsed)
+                self._schedule_session_clipboard_restore()
                 self.hud.post("hide")
                 return
             rms = compute_pcm16_rms(pcm)
             if rms < min_rms:
                 self.logger.info("静音/音量过低 (rms=%.1f < %.1f)，跳过识别", rms, min_rms)
+                self._schedule_session_clipboard_restore()
                 self.hud.post("info", text="未检测到清晰人声", color="#94a3b8", duration_ms=1300)
                 return
 
@@ -2108,15 +2176,18 @@ class VoiceTyperApp:
                     self.hud.post("info", text="↩️ 已撤销上一句", color="#38bdf8", duration_ms=1500)
                 else:
                     self.hud.post("info", text="↩️ 暂无可撤销的上一句", color="#94a3b8", duration_ms=1500)
+                self._schedule_session_clipboard_restore()
                 return
 
             if cmd == "send" and not text.strip():
                 send_enter_key()
+                self._schedule_session_clipboard_restore()
                 self.hud.post("info", text="↩️ 已执行发送", color="#22c55e", duration_ms=1200)
                 return
 
             if not text.strip() and cmd != "newline":
                 self.logger.info("SenseVoice (%s) 返回空文本 (%.2fs)", used_engine, dt)
+                self._schedule_session_clipboard_restore()
                 self.hud.post("info", text="未识别出有效文字", color="#94a3b8", duration_ms=1400)
                 return
 
@@ -2134,6 +2205,8 @@ class VoiceTyperApp:
                 else "unknown"
             )
             if not ax_ready or input_state == "non_editable":
+                self._session_prev_clipboard = None
+                self._session_last_clipboard_written = None
                 set_clipboard_text(text, transient=False)
                 reason = "未检测到输入框，已写入剪贴板" if ax_ready else "已写入剪贴板（开辅助功能后可自动上屏）"
                 self.logger.info(
@@ -2148,12 +2221,18 @@ class VoiceTyperApp:
                 self.hud.post("info", text=f"📋 {reason}", color="#38bdf8", duration_ms=2200)
                 return
 
+            want_restore = bool(self.cfg.get("restore_clipboard", True)) and typing_method == "clipboard"
+            if want_restore and self._session_prev_clipboard is None:
+                self._session_prev_clipboard = get_clipboard_text()
             ok = paste_text_to_active_window(
                 text,
                 auto_press_enter=bool(self.cfg.get("auto_press_enter", False)) or cmd == "send",
-                restore_clipboard=bool(self.cfg.get("restore_clipboard", True)),
+                restore_clipboard=False,
                 typing_method=typing_method,
             )
+            if ok and typing_method == "clipboard":
+                self._session_last_clipboard_written = text
+            self._schedule_session_clipboard_restore()
             if ok:
                 self._last_injected_len = len(text)
                 self._last_injected_win = get_frontmost_window_id()
@@ -2241,6 +2320,13 @@ class VoiceTyperApp:
                             elif kname == "caps_lock":
                                 self._caps_lock_before_hold = None
 
+                if self.sm.hold_armed or self.sm._hold_down_at is not None:
+                    win_vk_by_name = dict(win_tracked_vks)
+                    hold_vk = win_vk_by_name.get(self.sm.hold_key_name)
+                    if hold_vk is not None and any_other_win_vk_down({hold_vk}):
+                        self.sm.hold_armed = False
+                        self.sm._hold_dirty = True
+
             elif IS_MACOS and macos_plat is not None:
                 if self._mac_tap_active:
                     # Event-driven 0ms path from CGEventTap (handles Apple Silicon Fn/Globe reliably!)
@@ -2291,7 +2377,7 @@ class VoiceTyperApp:
                             self.sm.hold_armed = False
                             self.sm._hold_dirty = True
 
-            if self.sm.check_hold_ready(now):
+            if not self._is_recording and not self._is_transcribing and self.sm.check_hold_ready(now):
                 self.start_recording("hold")
             if self._is_recording and (now - self._rec_started_at) >= max_dur:
                 self.logger.warning("达到单次最长录音 %.0fs，自动结束并识别", max_dur)

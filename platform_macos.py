@@ -47,14 +47,24 @@ MAC_DANGEROUS_HOLD_MODIFIERS: set[str] = {
 MAC_BACKSPACE_CONFLICT_MODIFIERS: set[str] = {"fn"}
 
 
+_AX_TRUST_CACHE: tuple[float, bool] | None = None
+_AX_TRUST_TTL_SECONDS: float = 5.0
+
+
 def is_accessibility_trusted(prompt: bool = False) -> bool:
+    global _AX_TRUST_CACHE
     if sys.platform != "darwin":
         return True
+    now = time.monotonic()
+    if not prompt and _AX_TRUST_CACHE is not None and (now - _AX_TRUST_CACHE[0]) < _AX_TRUST_TTL_SECONDS:
+        return _AX_TRUST_CACHE[1]
     try:
         import ApplicationServices
 
         options = {ApplicationServices.kAXTrustedCheckOptionPrompt: bool(prompt)}
-        return bool(ApplicationServices.AXIsProcessTrustedWithOptions(options))
+        trusted = bool(ApplicationServices.AXIsProcessTrustedWithOptions(options))
+        _AX_TRUST_CACHE = (now, trusted)
+        return trusted
     except Exception:
         return False
 
@@ -232,12 +242,20 @@ def detect_focused_input_state() -> str:
         import ApplicationServices as AX
 
         sw = AX.AXUIElementCreateSystemWide()
+        try:
+            AX.AXUIElementSetMessagingTimeout(sw, 0.08)
+        except Exception:
+            pass
         err, focused = AX.AXUIElementCopyAttributeValue(sw, "AXFocusedUIElement", None)
         if err != 0 or focused is None:
             # Desktop / Finder with no focused text box
             if get_frontmost_app_bundle_id() == "com.apple.finder":
                 return "non_editable"
             return "unknown"
+        try:
+            AX.AXUIElementSetMessagingTimeout(focused, 0.08)
+        except Exception:
+            pass
 
         err_role, role_val = AX.AXUIElementCopyAttributeValue(focused, "AXRole", None)
         role = str(role_val) if (err_role == 0 and role_val is not None) else ""
@@ -317,6 +335,20 @@ def is_key_down(keycode: int) -> bool:
         return bool(Quartz.CGEventSourceKeyState(Quartz.kCGEventSourceStateCombinedSessionState, int(keycode)))
     except Exception:
         return False
+
+
+def is_key_name_down(key_name: str) -> bool:
+    """Verify whether a normalized key name (e.g. 'ctrl_l' or 'mac_kc:13') is physically held down right now."""
+    if sys.platform != "darwin":
+        return False
+    if key_name in MAC_VK_MAP:
+        return is_key_down(MAC_VK_MAP[key_name])
+    if key_name.startswith("mac_kc:"):
+        try:
+            return is_key_down(int(key_name.split(":", 1)[1]))
+        except ValueError:
+            return False
+    return False
 
 
 def any_other_key_down(exclude_keycodes: set[int]) -> bool:

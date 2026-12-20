@@ -56,28 +56,28 @@ def compute_pcm16_rms_fast(pcm_bytes: bytes) -> float:
     return math.sqrt(sq_sum / len(samples))
 
 
-def find_quiet_split_offset(
+def find_quiet_split_valley(
     pcm_bytes: bytes,
     sample_rate: int = 16000,
     search_tail_seconds: float = 0.9,
     frame_ms: int = 60,
-) -> int:
+) -> tuple[int, float]:
     """
-    Find the byte offset of the quietest short frame near the tail of pcm_bytes
-    so forced long-utterance splits don't chop right through the middle of a word.
-    Returns a 2-byte aligned offset into pcm_bytes.
+    Find `(byte_offset, min_rms)` of the quietest short frame near the tail of `pcm_bytes`
+    so long-utterance splits land cleanly inside a natural breath/pause valley instead of
+    chopping right through a multi-character word. Offset is always 2-byte aligned.
     """
     bytes_per_sec = sample_rate * 2
     total_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if total_len <= 0:
-        return 0
+        return 0, 0.0
     frame_bytes = max(2, int(bytes_per_sec * (frame_ms / 1000.0)))
     frame_bytes -= frame_bytes % 2
     search_bytes = min(total_len, int(bytes_per_sec * search_tail_seconds))
     search_bytes -= search_bytes % 2
     start = max(0, total_len - search_bytes)
     if total_len - start <= frame_bytes:
-        return total_len
+        return total_len, compute_pcm16_rms_fast(pcm_bytes[start:total_len])
 
     best_offset = total_len
     best_rms = float("inf")
@@ -90,7 +90,23 @@ def find_quiet_split_offset(
             best_offset -= best_offset % 2
         pos += frame_bytes // 2
         pos -= pos % 2
-    return best_offset
+    return best_offset, (0.0 if best_rms == float("inf") else best_rms)
+
+
+def find_quiet_split_offset(
+    pcm_bytes: bytes,
+    sample_rate: int = 16000,
+    search_tail_seconds: float = 0.9,
+    frame_ms: int = 60,
+) -> int:
+    """Backward-compatible wrapper returning only the 2-byte aligned quietest split offset."""
+    offset, _ = find_quiet_split_valley(
+        pcm_bytes,
+        sample_rate=sample_rate,
+        search_tail_seconds=search_tail_seconds,
+        frame_ms=frame_ms,
+    )
+    return offset
 
 
 @dataclass(frozen=True)
@@ -201,9 +217,10 @@ class StreamingSessionState:
     min_rms: float = 75.0
     min_stream_seconds: float = 0.35
     pause_commit_seconds: float = 1.20
-    max_segment_seconds: float = 12.0
+    max_segment_seconds: float = 14.0
+    hard_max_segment_seconds: float = 28.0
     max_live_backspaces: int = 12
-    max_final_backspaces: int = 24
+    max_final_backspaces: int = 32
     can_inject_live: bool = True
     allow_live_backspaces: bool = True
 
@@ -212,6 +229,7 @@ class StreamingSessionState:
     committed_segments: list[str] = field(default_factory=list)
     unflushed_committed: list[str] = field(default_factory=list)
     typed_in_segment: str = ""
+    carried_target_prefix: str = ""
     current_hypothesis: str = ""
     total_typed_chars: int = 0
     has_speech_in_segment: bool = False
@@ -278,7 +296,28 @@ class StreamingSessionState:
             return None
 
         pause_triggered = self.should_seal_on_pause(now)
-        max_len_triggered = seg_seconds >= self.max_segment_seconds and self.has_speech_in_segment
+        soft_split_ready = False
+        hard_split_ready = False
+        candidate_split_byte = total_bytes
+        hard_cap = max(self.max_segment_seconds, self.hard_max_segment_seconds)
+        if not pause_triggered and self.has_speech_in_segment and seg_seconds >= self.max_segment_seconds:
+            tail_window = 4.0 if seg_seconds >= hard_cap else 2.4
+            rel_split, valley_rms = find_quiet_split_valley(
+                seg_pcm,
+                sample_rate=self.sample_rate,
+                search_tail_seconds=tail_window,
+            )
+            cand_byte = self.segment_start_byte + rel_split
+            quiet_ceiling = max(35.0, self.min_rms * 0.85)
+            min_seg_bytes = int(bytes_per_sec * 2.5)
+            if seg_seconds >= hard_cap:
+                hard_split_ready = True
+                candidate_split_byte = cand_byte if (cand_byte - self.segment_start_byte) >= min_seg_bytes else total_bytes
+            elif valley_rms <= quiet_ceiling and (cand_byte - self.segment_start_byte) >= min_seg_bytes:
+                # Only soft-split 14-28s segments when a real quiet breath valley exists (never chop mid-word!)
+                soft_split_ready = True
+                candidate_split_byte = cand_byte
+        max_len_triggered = soft_split_ready or hard_split_ready
 
         # Skip redundant re-decoding when no speech yet or no meaningful new audio arrived
         min_new_bytes = int(bytes_per_sec * 0.16)
@@ -294,26 +333,26 @@ class StreamingSessionState:
         import time
 
         t0 = time.monotonic()
-        raw_text = transcribe_fn(seg_pcm, self.sample_rate).strip()
+        raw_seg_text = transcribe_fn(seg_pcm, self.sample_rate).strip()
         dt = time.monotonic() - t0
         self.last_decoded_byte = total_bytes
 
-        if not raw_text:
-            if pause_triggered:
+        if not raw_seg_text:
+            if pause_triggered and not self.carried_target_prefix:
                 # Silence after non-speech noise: drop noise segment cleanly
                 self._advance_segment(total_bytes, sealed_text=None)
             return None
 
+        raw_text = self.carried_target_prefix + raw_seg_text
         self.current_hypothesis = raw_text
 
         # Decide whether we are sealing this segment right now
         if pause_triggered or max_len_triggered:
-            # When live backspaces are forbidden (e.g. holding Fn on macOS), do NOT force-seal on a brief pause
-            # if the final hypothesis diverged from already-typed text — keep the segment open so finalize()
+            # When live backspaces are forbidden (e.g. holding Fn on macOS), do NOT seal below hard_cap (28s)
+            # if the hypothesis diverged from already-typed text — keep the segment open so finalize()
             # reconciles everything cleanly AFTER Fn is released!
             if (
-                pause_triggered
-                and not max_len_triggered
+                not hard_split_ready
                 and self._is_live_injection_active()
                 and not self.allow_live_backspaces
                 and self.typed_in_segment
@@ -328,16 +367,43 @@ class StreamingSessionState:
 
             split_byte = total_bytes
             if max_len_triggered and not pause_triggered:
-                rel_split = find_quiet_split_offset(seg_pcm, sample_rate=self.sample_rate)
-                split_byte = self.segment_start_byte + rel_split
+                split_byte = candidate_split_byte
                 if split_byte < total_bytes and (split_byte - self.segment_start_byte) >= int(bytes_per_sec * 1.0):
                     # Re-decode exact cut prefix for clean boundary text
                     cut_text = transcribe_fn(full_pcm[self.segment_start_byte : split_byte], self.sample_rate).strip()
                     if cut_text:
-                        raw_text = cut_text
+                        raw_text = self.carried_target_prefix + cut_text
 
             was_live = self._is_live_injection_active()
             patch = self._compute_patch_for_text(raw_text, is_final=True)
+
+            # If live injection couldn't reconcile a tail divergence at segment seal (e.g. 28s hard split while
+            # holding Fn on Mac, or >max_live_backspaces on Windows), commit ONLY the matched LCP prefix and
+            # carry the unreconciled suffix forward into the next segment so zero characters are ever lost!
+            if was_live and patch.is_noop and raw_text != self.typed_in_segment:
+                lcp = longest_common_prefix_len(self.typed_in_segment, raw_text)
+                matched_prefix = raw_text[:lcp]
+                leftover_typed = self.typed_in_segment[lcp:]
+                leftover_target = raw_text[lcp:]
+                if matched_prefix:
+                    self.committed_segments.append(matched_prefix)
+                self.segment_start_byte = split_byte
+                self.last_decoded_byte = split_byte
+                self.carried_target_prefix = leftover_target
+                self.typed_in_segment = leftover_typed
+                self.current_hypothesis = leftover_target
+                self.has_speech_in_segment = False
+                self.silence_started_at = None
+                self.agreement.reset()
+                return StreamStepOutcome(
+                    subtitle_committed=self.committed_text(),
+                    subtitle_live=leftover_target,
+                    patch=LivePatch(0, "", leftover_typed),
+                    sealed_segment_text=matched_prefix or None,
+                    segment_advanced_to_byte=split_byte,
+                    decode_seconds=dt,
+                )
+
             self._apply_patch_bookkeeping(patch)
             self._advance_segment(split_byte, sealed_text=raw_text, injected=was_live)
             return StreamStepOutcome(
@@ -376,14 +442,29 @@ class StreamingSessionState:
         seg_pcm = full_pcm[self.segment_start_byte : total_bytes]
         seg_seconds = len(seg_pcm) / bytes_per_sec
 
-        final_seg_text = ""
+        final_seg_only = ""
         dt = 0.0
         if seg_pcm and seg_seconds >= 0.12 and compute_pcm16_rms_fast(seg_pcm) >= max(18.0, self.min_rms * 0.45):
+            decode_pcm = seg_pcm
+            if self.last_decoded_byte > self.segment_start_byte and self.current_hypothesis:
+                unseen_pcm = full_pcm[self.last_decoded_byte : total_bytes]
+                unseen_sec = len(unseen_pcm) / bytes_per_sec
+                silence_floor = max(22.0, self.min_rms * 0.60)
+                if len(unseen_pcm) == 0 or (
+                    unseen_sec <= 0.36 and compute_pcm16_rms_fast(unseen_pcm) < silence_floor
+                ):
+                    decode_pcm = full_pcm[self.segment_start_byte : self.last_decoded_byte]
             t0 = time.monotonic()
-            final_seg_text = transcribe_fn(seg_pcm, self.sample_rate).strip()
+            final_seg_only = transcribe_fn(decode_pcm, self.sample_rate).strip()
             dt = time.monotonic() - t0
         elif self.current_hypothesis:
-            final_seg_text = self.current_hypothesis
+            if self.carried_target_prefix and self.current_hypothesis.startswith(self.carried_target_prefix):
+                final_seg_only = self.current_hypothesis[len(self.carried_target_prefix) :]
+            else:
+                final_seg_only = self.current_hypothesis
+
+        final_seg_text = (self.carried_target_prefix + final_seg_only) if self.carried_target_prefix else final_seg_only
+        self.carried_target_prefix = ""
 
         pending_prefix = "".join(self.unflushed_committed)
         self.unflushed_committed.clear()
@@ -479,6 +560,7 @@ class StreamingSessionState:
         self.segment_start_byte = next_start_byte
         self.last_decoded_byte = next_start_byte
         self.typed_in_segment = ""
+        self.carried_target_prefix = ""
         self.current_hypothesis = ""
         self.has_speech_in_segment = False
         self.silence_started_at = None
