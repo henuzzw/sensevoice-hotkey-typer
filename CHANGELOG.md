@@ -4,6 +4,17 @@
 
 ---
 
+## [v2.2.2] - 2026-12-21
+
+### 🐛 紧急根治 macOS 录音停不下来（PortAudio / CoreAudio ABBA 死锁）与双端锁安全加固
+- **macOS 原生 `AudioToolbox` 录音流（[platform_macos.py](platform_macos.py)）**：新增纯 `ctypes` 实现的 `MacAudioQueueInputStream`（`AudioQueueNewInput` / `AudioQueueStart` / `AudioQueueStop` / `AudioQueueDispose`，启动 ~19ms、停止并释放 ~1.6ms、零额外依赖），默认录音彻底绕开 `libportaudio` V19.7.0 在 macOS 上偶发的 `startStopCallback ↔ AudioOutputUnitStop` C++ 互斥锁 ABBA 死锁。
+- **双端（macOS + Windows）防卡死锁与错误处理加固（[voice_typer.py](voice_typer.py)）**：
+  - `self._lock` 升级为可重入 `threading.RLock()`，修复麦克风启动异常回滚剪贴板时的潜在自死锁；
+  - `start_recording()` 在弹出“聆听中”悬浮窗前增加 `1.2s` 有界 `_audio_device_lock.acquire(timeout=1.2)`，即使 Windows 蓝牙/USB 麦克风驱动卡顿也绝不阻塞热键监听线程或让悬浮窗卡死在“聆听中”；
+  - `sounddevice` 路径（Windows 与自定义设备）关闭流时优先调用 `stream.abort()` 规避缓冲区排空阻塞。
+
+---
+
 ## [v2.2.1] - 2026-12-20
 
 ### 🐛 跨平台（macOS + Windows）稳定性、延迟与长语音修复

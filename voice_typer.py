@@ -1286,7 +1286,7 @@ class VoiceTyperApp:
     def __init__(self, cfg: dict[str, Any], logger: logging.Logger) -> None:
         self.cfg = cfg
         self.logger = logger
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._audio_lock = threading.Lock()
         self._audio_device_lock = threading.Lock()
         self._stream: Any = None
@@ -1655,8 +1655,6 @@ class VoiceTyperApp:
         threading.Thread(target=_restore, daemon=True).start()
 
     def start_recording(self, mode: str) -> None:
-        import sounddevice as sd
-
         with self._lock:
             if self._is_recording or self._is_transcribing:
                 if mode == "hold" and not self._is_recording:
@@ -1749,17 +1747,37 @@ class VoiceTyperApp:
             else:
                 hint = "松开上屏" if mode == "hold" else "再按停 · Esc取消"
 
-            # Show HUD + play cue IMMEDIATELY before CoreAudio opens (~70ms) so press feels instant!
+            if not self._audio_device_lock.acquire(timeout=1.2):
+                self.logger.error("麦克风设备忙（等待音频设备释放超时），已中止本次启动")
+                self._is_recording = False
+                self.sm.recording_mode = None
+                self._stream_state = None
+                self._schedule_session_clipboard_restore()
+                self._set_tray_color("#22c55e")
+                self.hud.post("info", text="⚠️ 麦克风设备忙，请重试", color="#f59e0b", duration_ms=1800)
+                return
+
+            # Show HUD + play cue immediately after confirming audio device lock is available!
             now_start = time.monotonic()
             self._rec_started_at = now_start
             self._set_tray_color("#ef4444")
             play_beep_async(680, 40, bool(self.cfg.get("play_beeps", True)), kind="start")
             self.hud.post("recording", mode=mode, hint=hint, started_at=now_start)
 
+            stream_obj: Any = None
             try:
                 self._is_recording = True
-                with self._audio_device_lock:
-                    self._stream = sd.RawInputStream(
+                if IS_MACOS and macos_plat is not None and dev is None:
+                    stream_obj = macos_plat.MacAudioQueueInputStream(
+                        samplerate=sr,
+                        channels=ch,
+                        blocksize=int(sr * 0.05),
+                        callback=_audio_cb,
+                    )
+                else:
+                    import sounddevice as sd
+
+                    stream_obj = sd.RawInputStream(
                         samplerate=sr,
                         channels=ch,
                         dtype="int16",
@@ -1767,9 +1785,16 @@ class VoiceTyperApp:
                         device=dev,
                         callback=_audio_cb,
                     )
-                    self._stream.start()
+                stream_obj.start()
+                self._stream = stream_obj
             except Exception as exc:
                 self._is_recording = False
+                self._stream = None
+                if stream_obj is not None:
+                    try:
+                        stream_obj.close()
+                    except Exception:
+                        pass
                 self.logger.error("打开麦克风失败: %s", exc)
                 self.sm.recording_mode = None
                 self._stream_state = None
@@ -1777,6 +1802,8 @@ class VoiceTyperApp:
                 self._set_tray_color("#22c55e")
                 self.hud.post("info", text=f"麦克风启动失败: {exc}"[:32], color="#ef4444", duration_ms=2500)
                 return
+            finally:
+                self._audio_device_lock.release()
 
             if stream_state is not None:
                 self._stream_stop_evt = threading.Event()
@@ -1850,10 +1877,10 @@ class VoiceTyperApp:
         with self._lock:
             if not self._is_recording:
                 return
-            self._close_stream_locked()
+            self._is_recording = False
+            self._close_stream_locked(async_close=True)
             with self._audio_lock:
                 self._chunks = []
-            self._is_recording = False
             self.sm.recording_mode = None
             stream_state = self._stream_state
             stream_stop = self._stream_stop_evt
@@ -1919,16 +1946,23 @@ class VoiceTyperApp:
         self._stream = None
         if stream is None:
             return
+        fast_sync = bool(getattr(stream, "is_fast_sync_close", False))
 
         def _do_close() -> None:
             with self._audio_device_lock:
                 try:
-                    stream.stop()
+                    if fast_sync:
+                        stream.stop()
+                    elif hasattr(stream, "abort"):
+                        # Prefer Pa_AbortStream on sounddevice (Windows / custom device) to avoid buffer-drain hangs
+                        stream.abort()
+                    else:
+                        stream.stop()
                     stream.close()
                 except Exception:
                     pass
 
-        if async_close:
+        if async_close and not fast_sync:
             threading.Thread(target=_do_close, daemon=True).start()
         else:
             _do_close()

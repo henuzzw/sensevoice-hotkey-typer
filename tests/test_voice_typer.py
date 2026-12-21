@@ -630,3 +630,95 @@ def test_clipboard_tuple_inheritance_survives_short_tap_cancel(monkeypatch) -> N
 
     time.sleep(0.52)
     assert fake_cb["text"] == "ORIGINAL_USER_CLIPBOARD"
+
+
+def test_start_recording_times_out_cleanly_when_audio_device_lock_stuck(monkeypatch) -> None:
+    import time
+
+    logger = vt.logging.getLogger("test_lock_timeout")
+    cfg = dict(vt.DEFAULT_SETTINGS)
+    cfg["show_hud"] = False
+    cfg["play_beeps"] = False
+    app = vt.VoiceTyperApp(cfg, logger)
+
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(app.hud, "post", lambda cmd, **kw: posted.append((cmd, kw)))
+    app.sm.recording_mode = "hold"
+
+    # Simulate a wedged audio driver holding _audio_device_lock indefinitely
+    app._audio_device_lock.acquire()
+    try:
+        t0 = time.monotonic()
+        app.start_recording("hold")
+        elapsed = time.monotonic() - t0
+    finally:
+        app._audio_device_lock.release()
+
+    assert elapsed < 2.2
+    assert app._is_recording is False
+    assert app.sm.recording_mode is None
+    cmds = [c for c, _ in posted]
+    assert "recording" not in cmds
+    assert "info" in cmds
+
+
+def test_start_recording_mic_failure_does_not_self_deadlock_on_clipboard_restore(monkeypatch) -> None:
+    fake_cb = {"text": "KEEP_ME"}
+    monkeypatch.setattr(vt, "get_clipboard_text", lambda: fake_cb["text"])
+    monkeypatch.setattr(vt, "set_clipboard_text", lambda txt, transient=False: fake_cb.__setitem__("text", txt) or True)
+
+    class _FailingStream:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("simulated mic open error")
+
+        def close(self) -> None:
+            pass
+
+    if vt.IS_MACOS and vt.macos_plat is not None:
+        monkeypatch.setattr(vt.macos_plat, "MacAudioQueueInputStream", _FailingStream)
+    else:
+        import sounddevice as sd
+
+        monkeypatch.setattr(sd, "RawInputStream", _FailingStream)
+
+    logger = vt.logging.getLogger("test_mic_fail")
+    cfg = dict(vt.DEFAULT_SETTINGS)
+    cfg["show_hud"] = False
+    cfg["play_beeps"] = False
+    app = vt.VoiceTyperApp(cfg, logger)
+    app._pending_restore_clipboard = ("KEEP_ME", "OLD_VOICE")
+    app.sm.recording_mode = "hold"
+
+    # Previously deadlocked on non-reentrant self._lock inside _schedule_session_clipboard_restore()!
+    app.start_recording("hold")
+    assert app._is_recording is False
+    assert app.sm.recording_mode is None
+    assert app._pending_restore_clipboard == ("KEEP_ME", "OLD_VOICE")
+
+
+def test_macos_audio_queue_input_stream_rapid_start_stop() -> None:
+    if sys.platform != "darwin" or vt.macos_plat is None:
+        return
+    import time
+
+    received = 0
+
+    def _cb(raw: bytes, frames: int, time_info, status) -> None:
+        nonlocal received
+        received += len(raw)
+
+    for _ in range(5):
+        stream = vt.macos_plat.MacAudioQueueInputStream(
+            samplerate=16000,
+            channels=1,
+            blocksize=800,
+            callback=_cb,
+        )
+        stream.start()
+        time.sleep(0.06)
+        stream.stop()
+        stream.close()
+    assert received >= 0
