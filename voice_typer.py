@@ -80,7 +80,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "max_segment_seconds": 14.0,
     "hard_max_segment_seconds": 28.0,
     "max_live_backspaces": 12,
-    "max_final_backspaces": 32,
+    "max_final_backspaces": 48,
     "cancel_erases_live_text": True,
     "enhance_tone_punctuation": True,
     "enable_tech_glossary": True,
@@ -699,7 +699,7 @@ def apply_live_patch(
             (VK_CONTROL, KEYEVENTF_KEYUP),
         ]) > 0
         if ok:
-            time.sleep(0.035)
+            time.sleep(0.055)
         return ok
     return False
 
@@ -1716,7 +1716,7 @@ class VoiceTyperApp:
                     max_segment_seconds=float(self.cfg.get("max_segment_seconds", 14.0)),
                     hard_max_segment_seconds=float(self.cfg.get("hard_max_segment_seconds", 28.0)),
                     max_live_backspaces=int(self.cfg.get("max_live_backspaces", 12)),
-                    max_final_backspaces=int(self.cfg.get("max_final_backspaces", 32)),
+                    max_final_backspaces=int(self.cfg.get("max_final_backspaces", 48)),
                     can_inject_live=can_inject_live,
                     allow_live_backspaces=not backspace_conflict,
                 )
@@ -1850,7 +1850,26 @@ class VoiceTyperApp:
                     raw = self._local_engine.transcribe_pcm16(b, sample_rate=sr, enhance_punctuation=enhance_punct)
                     return self._postprocess_text(raw, is_final=False).text
 
-                outcome = state.process_partial(full_pcm, time.monotonic(), _stream_decode)
+                def _commit_patch(patch: Any) -> bool:
+                    # Atomic 2-phase commit: NEVER let StreamingSessionState mark characters as typed
+                    # if Fn/CapsLock was already released or apply_live_patch failed!
+                    if stop_evt.is_set():
+                        return False
+                    ok = apply_live_patch(
+                        patch.backspaces,
+                        patch.insert_text,
+                        typing_method=typing_method,
+                    )
+                    if ok and patch.insert_text and typing_method == "clipboard":
+                        self._session_last_clipboard_written = patch.insert_text
+                    return ok
+
+                outcome = state.process_partial(
+                    full_pcm,
+                    time.monotonic(),
+                    _stream_decode,
+                    commit_patch_fn=_commit_patch,
+                )
             except Exception as exc:
                 self.logger.warning("实时流式解码片段异常: %s", exc)
                 continue
@@ -1863,15 +1882,6 @@ class VoiceTyperApp:
                 committed=outcome.subtitle_committed,
                 live=outcome.subtitle_live,
             )
-
-            if not outcome.patch.is_noop:
-                ok = apply_live_patch(
-                    outcome.patch.backspaces,
-                    outcome.patch.insert_text,
-                    typing_method=typing_method,
-                )
-                if ok and outcome.patch.insert_text and typing_method == "clipboard":
-                    self._session_last_clipboard_written = outcome.patch.insert_text
 
     def cancel_recording(self) -> None:
         with self._lock:
@@ -1892,7 +1902,7 @@ class VoiceTyperApp:
         if stream_stop is not None:
             stream_stop.set()
         if stream_thread is not None and stream_thread.is_alive():
-            stream_thread.join(timeout=1.0)
+            stream_thread.join(timeout=2.0)
 
         # Optionally erase uncommitted live-typed tail in current segment if user pressed Esc
         if (
@@ -1976,7 +1986,7 @@ class VoiceTyperApp:
     ) -> None:
         try:
             if stream_thread is not None and stream_thread.is_alive():
-                stream_thread.join(timeout=0.6)
+                stream_thread.join(timeout=5.0)
 
             min_dur = float(self.cfg.get("min_duration_seconds", 0.30))
             min_rms = float(self.cfg.get("min_rms", 75.0))

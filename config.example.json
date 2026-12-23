@@ -13,7 +13,7 @@
   "max_segment_seconds": 14.0,
   "hard_max_segment_seconds": 28.0,
   "max_live_backspaces": 12,
-  "max_final_backspaces": 32,
+  "max_final_backspaces": 48,
   "cancel_erases_live_text": true,
   "enhance_tone_punctuation": true,
   "enable_tech_glossary": true,

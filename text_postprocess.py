@@ -82,6 +82,12 @@ _TECH_HOMOPHONE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIAent|AIA\s*镜态"), "AI Agent"),
     (re.compile(r"(?:不属|不署)(?:预发|浴发)"), "部署预发"),
     (re.compile(r"部署理发机器"), "部署预发机器"),
+    (re.compile(r"一发(?=分支|环境|机器)"), "预发"),
+    (re.compile(r"(?<![A-Za-z])tage(?=\s*分支)", re.IGNORECASE), "stage"),
+    (re.compile(r"神册"), "神策"),
+    (re.compile(r"(?<=配置|新增|加个|两个|一个)买点"), "埋点"),
+    (re.compile(r"买点(?=给我列|上报|事件|校验|文档|需求)"), "埋点"),
+    (re.compile(r"(?<![A-Za-z])ORCHESTRAATTOR(?![A-Za-z])", re.IGNORECASE), "Orchestrator"),
 )
 
 _TECH_CASING_RULES: tuple[tuple[re.Pattern[str], str], ...] = (

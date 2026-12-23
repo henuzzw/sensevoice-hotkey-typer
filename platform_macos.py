@@ -461,9 +461,9 @@ def _post_key_event(keycode: int, flags: int = 0) -> bool:
         Quartz.CGEventSetFlags(ev_up, int(flags))
         Quartz.CGEventSetIntegerValueField(ev_down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         Quartz.CGEventSetIntegerValueField(ev_up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
+        Quartz.CGEventPost(Quartz.kCGSessionEventTap, ev_down)
         time.sleep(0.004)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
+        Quartz.CGEventPost(Quartz.kCGSessionEventTap, ev_up)
         return True
     except Exception:
         return False
@@ -551,11 +551,11 @@ def apply_live_patch_macos(
         return inject_unicode_text(insert_text)
     if not set_clipboard_text(insert_text, transient=True):
         return False
-    time.sleep(0.018)
+    time.sleep(0.020)
     ok = send_cmd_v()
     if ok:
-        # Let Electron/Qt/WeChat consume Cmd+V from NSPasteboard before any subsequent patch overwrites it!
-        time.sleep(0.045)
+        # Let Electron/Chrome/IDEA/WeChat consume Cmd+V from NSPasteboard before any subsequent patch overwrites it!
+        time.sleep(0.075)
     return ok
 
 

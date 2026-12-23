@@ -220,7 +220,7 @@ class StreamingSessionState:
     max_segment_seconds: float = 14.0
     hard_max_segment_seconds: float = 28.0
     max_live_backspaces: int = 12
-    max_final_backspaces: int = 32
+    max_final_backspaces: int = 48
     can_inject_live: bool = True
     allow_live_backspaces: bool = True
 
@@ -277,6 +277,8 @@ class StreamingSessionState:
         full_pcm: bytes,
         now: float,
         transcribe_fn: Callable[[bytes, int], str],
+        *,
+        commit_patch_fn: Callable[[LivePatch], bool] | None = None,
     ) -> StreamStepOutcome | None:
         """
         Inspect new audio in the active segment, decode if enough new speech arrived,
@@ -377,6 +379,12 @@ class StreamingSessionState:
             was_live = self._is_live_injection_active()
             patch = self._compute_patch_for_text(raw_text, is_final=True)
 
+            if not patch.is_noop and commit_patch_fn is not None:
+                if not commit_patch_fn(patch):
+                    # Patch was aborted (e.g. user released Fn mid-decode) or failed to paste:
+                    # leave segment/typed_in_segment untouched so finalize() flushes 100% cleanly!
+                    return None
+
             # If live injection couldn't reconcile a tail divergence at segment seal (e.g. 28s hard split while
             # holding Fn on Mac, or >max_live_backspaces on Windows), commit ONLY the matched LCP prefix and
             # carry the unreconciled suffix forward into the next segment so zero characters are ever lost!
@@ -415,8 +423,14 @@ class StreamingSessionState:
                 decode_seconds=dt,
             )
 
-        # Mid-sentence partial update
+        # Mid-sentence partial update (atomic 2-phase commit: never advance typed_in_segment or
+        # LocalAgreementTracker.confirmed unless commit_patch_fn actually pasted the patch!)
+        prev_confirmed = self.agreement.confirmed
         patch = self._compute_patch_for_text(raw_text, is_final=False)
+        if not patch.is_noop and commit_patch_fn is not None:
+            if not commit_patch_fn(patch):
+                self.agreement.confirmed = prev_confirmed
+                return None
         self._apply_patch_bookkeeping(patch)
         return StreamStepOutcome(
             subtitle_committed=self.committed_text(),
@@ -540,12 +554,23 @@ class StreamingSessionState:
             return LivePatch(0, pending_prefix, self.typed_in_segment)
 
         # Modifiers (including Fn) are 100% released at finalize time -> reconcile exact diff cleanly!
-        return compute_live_diff(
+        patch = compute_live_diff(
             self.typed_in_segment,
             final_seg_text,
             max_backspaces=self.max_final_backspaces,
             allow_backspace=True,
         )
+        if patch.is_noop and self.typed_in_segment and self.typed_in_segment != final_seg_text:
+            # Early char/comma revised beyond max_final_backspaces: anchor on the trailing suffix of
+            # typed_in_segment so any remaining untyped tail at the end of final_seg_text is never dropped!
+            max_k = min(12, len(self.typed_in_segment))
+            for k in range(max_k, 2, -1):
+                anchor = self.typed_in_segment[-k:]
+                pos = final_seg_text.rfind(anchor)
+                if pos != -1 and (pos + k) < len(final_seg_text):
+                    tail = final_seg_text[pos + k :]
+                    return LivePatch(0, tail, self.typed_in_segment + tail)
+        return patch
 
     def _apply_patch_bookkeeping(self, patch: LivePatch) -> None:
         if not patch.is_noop:

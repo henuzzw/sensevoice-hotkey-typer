@@ -4,6 +4,22 @@
 
 ---
 
+## [v2.2.3] - 2026-12-23
+
+### 🐛 根治“悬浮窗显示完整原话、输入框却漏掉中间多字”（Windows + macOS 双端修复）
+- **流式补丁两阶段原子提交（[streaming_asr.py](streaming_asr.py) + [voice_typer.py](voice_typer.py)）**：
+  - 修复松开热键瞬间若流式线程刚好解码完一帧，旧代码先修改了 `typed_in_segment` / `LocalAgreementTracker.confirmed` 账本随后又因 `stop_evt.is_set()` 跳过 `apply_live_patch()`，导致 `finalize()` 误以为该段文字已上屏而永久丢失中间 5~20 字的竞态 Bug；
+  - 新增 `commit_patch_fn` 原子回调：只有实际完成粘贴并返回 `True` 才推进已上屏账本，松手中断或粘贴失败时零污染回滚，由 `finalize()` 一次性完整补全。
+- **消除流式/定稿并发竞态与长句尾锚防漏字（Windows + macOS）**：
+  - `_process_audio_worker` 等待流式线程退出的超时由 `0.6s` 放宽至 `5.0s`，杜绝定稿与流式线程并发读写剪贴板；
+  - `max_final_backspaces` 放宽至 `48`，并在早段标点/同音字改写超过回删上限时新增末尾锚点（suffix-anchor）兜底，绝不丢弃句尾未上屏文字。
+- **macOS 粘贴修饰键隔离 & 双端剪贴板消费稳定期加固（[platform_macos.py](platform_macos.py)）**：
+  - Mac 合成按键改投 `kCGSessionEventTap`，避免按住物理 `Fn` 期间 HID 层将 `SecondaryFn` 合并进 `Cmd+V` 导致部分原生/Java/Electron 应用吞掉粘贴；
+  - 粘贴后消费等待分别提升至 `75ms`（Mac）与 `55ms`（Windows），消除连续流式上屏的剪贴板覆盖竞态。
+- **词典增强（[text_postprocess.py](text_postprocess.py)）**：新增 `神册 → 神策`、语境受保护的 `买点 → 埋点`（不误伤金融“最佳买点”）、`一发分支 → 预发分支`、`tage 分支 → stage 分支`、`ORCHESTRAATTOR → Orchestrator`。
+
+---
+
 ## [v2.2.2] - 2026-12-21
 
 ### 🐛 紧急根治 macOS 录音停不下来（PortAudio / CoreAudio ABBA 死锁）与双端锁安全加固

@@ -722,3 +722,83 @@ def test_macos_audio_queue_input_stream_rapid_start_stop() -> None:
         stream.stop()
         stream.close()
     assert received >= 0
+
+
+def test_aborted_or_failed_partial_patch_never_drops_characters_on_finalize() -> None:
+    """
+    Regression test for 'HUD shows full text, input box drops middle chunk':
+    When Fn/CapsLock is released while process_partial() is mid-decode (commit_patch_fn returns False),
+    state.typed_in_segment & LocalAgreementTracker.confirmed MUST stay rolled back so finalize()
+    flushes 100% of the remaining text into the input box!
+    """
+    state = sa.StreamingSessionState(
+        live_mode=sa.LIVE_MODE_STABLE_PREFIX,
+        min_rms=75.0,
+        can_inject_live=True,
+        allow_live_backspaces=False,
+    )
+    typed_box = ""
+
+    def apply_patch(patch: sa.LivePatch) -> bool:
+        nonlocal typed_box
+        if patch.backspaces:
+            typed_box = typed_box[: -patch.backspaces]
+        typed_box += patch.insert_text
+        return True
+
+    # Partial 1 & 2 succeed while Fn is held -> types "本地" into input box
+    pcm = _make_pcm(0.8, amplitude=1400)
+    state.observe_audio_energy(1400.0, 0.8)
+    state.process_partial(pcm, 0.8, lambda b, sr: "本地如何", commit_patch_fn=apply_patch)
+
+    pcm += _make_pcm(0.6, amplitude=1400)
+    state.observe_audio_energy(1400.0, 1.4)
+    state.process_partial(pcm, 1.4, lambda b, sr: "本地如何打开", commit_patch_fn=apply_patch)
+    assert typed_box == "本地"
+    assert state.typed_in_segment == "本地"
+
+    # Partial 3 decodes the rest ("本地如何打开这个文件？"), computes delta "如何打开这个",
+    # BUT user released Fn mid-decode so commit_patch_fn returns False (aborted without pasting)!
+    pcm += _make_pcm(1.0, amplitude=1400)
+    state.observe_audio_energy(1400.0, 2.4)
+    aborted = state.process_partial(
+        pcm,
+        2.4,
+        lambda b, sr: "本地如何打开这个文件？",
+        commit_patch_fn=lambda p: False,
+    )
+    assert aborted is None
+    assert typed_box == "本地"
+    assert state.typed_in_segment == "本地"
+    assert state.agreement.confirmed == "本地"
+
+    # Now finalize() runs (even hitting silent-tail cache!) and MUST flush ALL 9 remaining chars!
+    fin = state.finalize(pcm + _make_pcm(0.15, amplitude=5), lambda b, sr: "本地如何打开这个文件？")
+    apply_patch(fin.patch)
+    assert fin.patch.insert_text == "如何打开这个文件？"
+    assert typed_box == fin.subtitle_committed == "本地如何打开这个文件？"
+
+
+def test_finalize_suffix_anchor_preserves_untyped_tail_beyond_max_backspaces() -> None:
+    state = sa.StreamingSessionState(
+        live_mode=sa.LIVE_MODE_STABLE_PREFIX,
+        min_rms=75.0,
+        max_final_backspaces=8,
+        can_inject_live=True,
+    )
+    already = "另外再加两个埋点用户从前置节点点击按钮时"
+    state.typed_in_segment = already
+    state.total_typed_chars = len(already)
+    # Early comma inserted at index 2 (18 chars from end > max_final_backspaces=8), plus new ending "，提交任务。"
+    target = "另外，再加两个埋点用户从前置节点点击按钮时，提交任务。"
+    fin = state.finalize(_make_pcm(1.0, amplitude=1400), lambda b, sr: target)
+    assert fin.patch.backspaces == 0
+    assert fin.patch.insert_text == "，提交任务。"
+
+
+def test_dec23_glossary_fixes_without_false_positives() -> None:
+    assert tp.postprocess_transcript("把买点给我列一下，我去神册上配置买点。").text == "把埋点给我列一下，我去神策上配置埋点。"
+    assert tp.postprocess_transcript("把本分支合并到 tage 分支，本次部署一发分支。").text == "把本分支合并到 stage 分支，本次部署预发分支。"
+    assert tp.postprocess_transcript("当前的模式是 ORCHESTRAATTOR。").text == "当前的模式是 Orchestrator。"
+    # Preserve real financial '买点' and idiom '一发不可收拾'
+    assert tp.postprocess_transcript("现在是股票最佳买点，一发不可收拾。").text == "现在是股票最佳买点，一发不可收拾。"
